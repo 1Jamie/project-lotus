@@ -309,6 +309,7 @@ export declare class ServoWindow extends EventEmitter {
 
   sendToRenderer(channel: string, data: any, immediate?: boolean): void;
   sendToPaneRenderer(paneId: string, channel: string, data: any, immediate?: boolean): void;
+  setGameActivityProbe(enabled: boolean, intervalMs?: number): void;
 
   /**
    * Events:

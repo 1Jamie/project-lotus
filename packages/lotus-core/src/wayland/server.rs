@@ -21,7 +21,7 @@ use smithay::delegate_viewporter;
 use smithay::delegate_xdg_shell;
 use smithay::delegate_xwayland_shell;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
-use smithay::utils::{Logical, Point, Serial, Transform};
+use smithay::utils::{IsAlive, Logical, Point, Serial, Transform};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::backend::renderer::utils::{
     on_commit_buffer_handler, with_renderer_surface_state, Buffer as RendererBuffer,
@@ -39,7 +39,8 @@ use smithay::wayland::dmabuf::{
 };
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+    XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::viewporter::ViewporterState;
@@ -75,6 +76,27 @@ pub struct ClientState {
     pub pane_id: Option<String>,
 }
 impl wayland_server::backend::ClientData for ClientState {}
+
+struct LotusSurfaceId(u32);
+static NEXT_SURFACE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Globally unique surface ID across all nested Wayland clients (`wl_surface.id().protocol_id()`
+/// is only per-client and collides when Vesktop/Discord/Ghostty open surfaces with the same
+/// protocol ID as the primary game surface).
+pub fn unique_surface_id(surface: &WlSurface) -> u32 {
+    with_states(surface, |states| {
+        if let Some(id) = states.data_map.get::<LotusSurfaceId>() {
+            return id.0;
+        }
+        let id = NEXT_SURFACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        states.data_map.insert_if_missing(|| LotusSurfaceId(id));
+        states
+            .data_map
+            .get::<LotusSurfaceId>()
+            .map(|x| x.0)
+            .unwrap_or(id)
+    })
+}
 
 /// Nested client cursor request, forwarded to the host winit window.
 #[derive(Debug, Clone)]
@@ -128,7 +150,69 @@ pub enum WaylandEvent {
         pane_id: String,
         surface_id: u32,
     },
+    PopupConfigured {
+        pane_id: String,
+        surface_id: u32,
+        /// Render top-left of the popup's wl_surface buffer in parent-pane logical coordinates.
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    PopupUnmapped {
+        pane_id: String,
+        surface_id: u32,
+    },
+    PopupDestroyed {
+        pane_id: String,
+        surface_id: u32,
+    },
     CursorChanged(NestedCursor),
+}
+
+#[derive(Clone, Debug)]
+pub struct PopupRecord {
+    pub surface: PopupSurface,
+    pub pane_id: String,
+    pub parent_id: u32,
+    /// Position of popup's window geometry relative to parent's window geometry.
+    pub rel_x: i32,
+    pub rel_y: i32,
+    /// Position of popup's window geometry relative to the owning pane's toplevel (0,0).
+    pub abs_x: i32,
+    pub abs_y: i32,
+    /// Configured geometry size (logical).
+    pub width: i32,
+    pub height: i32,
+    /// xdg_surface.set_window_geometry offset (loc.x, loc.y) of the popup surface.
+    pub geo_offset_x: i32,
+    pub geo_offset_y: i32,
+    /// Last committed buffer dimensions (0 until first buffer commit).
+    pub buf_w: u32,
+    pub buf_h: u32,
+    pub grabbed: bool,
+    pub mapped: bool,
+    pub dismissed: bool,
+}
+
+impl PopupRecord {
+    pub fn render_origin(&self) -> (i32, i32) {
+        (self.abs_x - self.geo_offset_x, self.abs_y - self.geo_offset_y)
+    }
+
+    pub fn hit_size(&self) -> (i32, i32) {
+        let w = if self.buf_w > 0 {
+            self.buf_w as i32
+        } else {
+            self.width.max(1)
+        };
+        let h = if self.buf_h > 0 {
+            self.buf_h as i32
+        } else {
+            self.height.max(1)
+        };
+        (w, h)
+    }
 }
 
 pub struct LotusWaylandState {
@@ -169,7 +253,11 @@ pub struct LotusWaylandState {
     pub toplevel: Option<ToplevelSurface>,
     pub toplevels: Vec<ToplevelSurface>,
     pub toplevel_surfaces: HashMap<u32, ToplevelSurface>,
-    pub popup_surfaces: HashMap<u32, PopupSurface>,
+    /// Last `(width, height)` sent in `xdg_toplevel.configure` per toplevel `surface_id`.
+    pub last_toplevel_configure: HashMap<u32, (u32, u32)>,
+    pub popup_records: HashMap<u32, PopupRecord>,
+    pub popup_order: Vec<u32>,
+    pub swallowed_dismiss_button: Option<u32>,
     pub x11_surfaces: HashMap<u32, X11Surface>,
     pub pane_toplevel_stacks: HashMap<String, Vec<u32>>,
     pub focused_surface: Option<WlSurface>,
@@ -179,12 +267,17 @@ pub struct LotusWaylandState {
     /// Locked vsync: wl_buffers kept alive until a strictly newer frame is presented.
     buffer_holds: HashMap<u32, VsyncBufferHolds<RendererBuffer>>,
     pub event_sender: Sender<WaylandEvent>,
+    /// Acquire fences exported this turn, registered on calloop before the next dispatch.
+    pending_acquire: Vec<(std::os::fd::OwnedFd, crate::wayland::dmabuf::DmabufFrameDescriptor)>,
+    /// This commit's presentation feedback must stay staged until the fence fires.
+    acquire_wait: bool,
     pub target_size: (u32, u32),
     pub xwayland_shell_state: XWaylandShellState,
     pub xwm: Option<X11Wm>,
     pub window_id: String,
     pub pane_registrations: Arc<parking_lot::Mutex<Vec<crate::wayland::PaneRegistration>>>,
     pub surface_to_pane: Arc<parking_lot::Mutex<HashMap<u32, String>>>,
+    pub splash_or_override_surfaces: Arc<parking_lot::Mutex<std::collections::HashSet<u32>>>,
     pub known_surfaces: HashMap<u32, WlSurface>,
     /// Host monitor refresh in millihertz (e.g. 60000 = 60 Hz). Advertised on wl_output.
     pub refresh_rate_millihertz: u32,
@@ -193,10 +286,6 @@ pub struct LotusWaylandState {
     pub host_game_mode: bool,
     /// Last NestedPointerLock state we told the host about (debounce).
     pub last_emitted_pointer_lock: bool,
-    /// Oneshot lock was active when overlay took the pointer. A destroyed
-    /// constraint on the way back must not clear the shoe; the client recreates
-    /// it after a focus bounce.
-    pub restore_pointer_lock: bool,
     /// Last pointer location delivered to the primary/game surface (nest logical).
     /// Used to re-enter after F12 instead of warping to output center.
     pub last_primary_pointer_pos: Option<Point<f64, Logical>>,
@@ -243,6 +332,7 @@ impl LotusWaylandState {
         refresh_rate_millihertz: u32,
         pane_registrations: Arc<parking_lot::Mutex<Vec<crate::wayland::PaneRegistration>>>,
         surface_to_pane: Arc<parking_lot::Mutex<HashMap<u32, String>>>,
+        splash_or_override_surfaces: Arc<parking_lot::Mutex<std::collections::HashSet<u32>>>,
     ) -> Self {
         let refresh_rate_millihertz = refresh_rate_millihertz.max(1);
         let compositor_state = CompositorState::new::<Self>(&display_handle);
@@ -370,7 +460,10 @@ impl LotusWaylandState {
             toplevel: None,
             toplevels: Vec::new(),
             toplevel_surfaces: HashMap::new(),
-            popup_surfaces: HashMap::new(),
+            last_toplevel_configure: HashMap::new(),
+            popup_records: HashMap::new(),
+            popup_order: Vec::new(),
+            swallowed_dismiss_button: None,
             x11_surfaces: HashMap::new(),
             pane_toplevel_stacks: HashMap::new(),
             focused_surface: None,
@@ -379,19 +472,86 @@ impl LotusWaylandState {
             previous_dmabuf: None,
             buffer_holds: HashMap::new(),
             event_sender,
+            pending_acquire: Vec::new(),
+            acquire_wait: false,
             target_size,
             xwayland_shell_state,
             xwm: None,
             window_id,
             pane_registrations,
             surface_to_pane,
+            splash_or_override_surfaces,
             known_surfaces: HashMap::new(),
             refresh_rate_millihertz,
             // Atrium windows start in game mode.
             host_game_mode: false,
             last_emitted_pointer_lock: false,
-            restore_pointer_lock: false,
             last_primary_pointer_pos: None,
+        }
+    }
+
+    pub fn take_pending_acquire(
+        &mut self,
+    ) -> Vec<(std::os::fd::OwnedFd, crate::wayland::dmabuf::DmabufFrameDescriptor)> {
+        std::mem::take(&mut self.pending_acquire)
+    }
+
+    /// `true` when the frame stays off the host queue until its write fence
+    /// signals. `false` when `desc` was already sent and the host may wake now.
+    fn arm_acquire_fence(&mut self, desc: crate::wayland::dmabuf::DmabufFrameDescriptor) -> bool {
+        let Some(fd) = crate::wayland::dmabuf::export_acquire_fence(&desc.dmabuf) else {
+            let _ = self.event_sender.send(WaylandEvent::FrameCommitted(desc));
+            return false;
+        };
+        self.pending_acquire.push((fd, desc));
+        true
+    }
+
+    pub(crate) fn wake_for_committed_frame(&mut self, surface_id: u32) {
+        use std::sync::atomic::Ordering;
+        crate::app::NESTED_REDRAW_GEN.fetch_add(1, Ordering::SeqCst);
+        let is_primary = {
+            let s2p = self.surface_to_pane.lock();
+            let panes = self.pane_registrations.lock();
+            s2p.get(&surface_id)
+                .and_then(|pid| panes.iter().find(|p| &p.pane_id == pid))
+                .map(|p| p.is_primary)
+                .unwrap_or(false)
+        };
+        let wake = if is_primary {
+            crate::pacing::note_primary_game_commit();
+            let period_ns = 1_000_000_000_000u64 / self.refresh_rate_millihertz.max(1) as u64;
+            crate::pacing::note_primary_commit_ready(
+                crate::pacing::clock_monotonic_ns(),
+                period_ns,
+            );
+            if let Some(primary) = {
+                let panes = self.pane_registrations.lock();
+                panes
+                    .iter()
+                    .find(|p| p.is_primary)
+                    .map(|p| p.pane_id.clone())
+            } {
+                if let Some(surface) = self.toplevel_surface_for_pane(&primary) {
+                    self.sync_pointer_lock_for_surface(&surface);
+                }
+            }
+            true
+        } else if !self.host_game_mode {
+            true
+        } else {
+            !crate::pacing::game_commit_fresh(std::time::Duration::from_millis(
+                crate::pacing::PACING_IDLE_MS,
+            ))
+        };
+        if wake && !crate::app::NESTED_REDRAW_PENDING.swap(true, Ordering::SeqCst) {
+            if let Some(proxy) = crate::app::EVENT_LOOP_PROXY.get() {
+                let _ = proxy.send_event(crate::app::EngineCommand::RedrawWindow(
+                    self.window_id.clone(),
+                ));
+            } else {
+                crate::app::NESTED_REDRAW_PENDING.store(false, Ordering::SeqCst);
+            }
         }
     }
 
@@ -485,7 +645,10 @@ impl LotusWaylandState {
         if same {
             return (holds.latest_seq(), false);
         }
-        (holds.push_new(buffer), true)
+        let fence_ok = crate::gl::retire_fence_signaled();
+        let (seq, released) = holds.push_keeping(buffer, fence_ok);
+        drop(released);
+        (seq, true)
     }
 
     /// SHM pixels are copied at commit, and each commit is its own frame even
@@ -507,6 +670,24 @@ impl LotusWaylandState {
         }
     }
 
+    /// Buffers already scanned out, whose sample fence has signaled.
+    /// The frame on screen and anything newer stay pinned.
+    pub(crate) fn release_retired_holds(&mut self) {
+        let fence_ok = crate::gl::retire_fence_signaled();
+        for holds in self.buffer_holds.values_mut() {
+            let _released = holds.release_older_than_displayed(fence_ok);
+        }
+    }
+
+    /// Presenter skipped these seqs. Do not free the scanned-out buffer.
+    pub(crate) fn release_skipped_holds(&mut self, surface_id: u32, seqs: &[u64]) {
+        let Some(holds) = self.buffer_holds.get_mut(&surface_id) else {
+            return;
+        };
+        let fence_ok = crate::gl::retire_fence_signaled();
+        let _released = holds.release_skipped(seqs, fence_ok);
+    }
+
     /// Drop wl_buffers strictly older than `seq`. The presented buffer stays pinned.
     pub(crate) fn release_presented_buffer(&mut self, surface_id: u32, seq: u64) {
         let Some(holds) = self.buffer_holds.get_mut(&surface_id) else {
@@ -524,7 +705,7 @@ impl LotusWaylandState {
     }
 
     fn surface_is_primary(&self, surface: &WlSurface) -> bool {
-        let sid = surface.id().protocol_id();
+        let sid = unique_surface_id(surface);
         let Some(pane_id) = self.surface_to_pane.lock().get(&sid).cloned() else {
             return false;
         };
@@ -589,7 +770,7 @@ impl LotusWaylandState {
         false
     }
 
-    fn emit_pointer_lock(&mut self, active: bool) {
+    pub(super) fn emit_pointer_lock(&mut self, active: bool) {
         if self.last_emitted_pointer_lock == active {
             return;
         }
@@ -603,8 +784,6 @@ impl LotusWaylandState {
     }
 
     fn sync_pointer_lock_for_surface(&mut self, surface: &WlSurface) {
-        // 1 = active, 0 = present but inactive (client unlocked), -1 = absent
-        // (oneshot destroyed on leave / not yet recreated after F12 enter).
         let status = if let Some(pointer) = self.seat.get_pointer() {
             with_pointer_constraint(surface, &pointer, |constraint| match constraint {
                 Some(c) if c.is_active() => 1,
@@ -616,29 +795,15 @@ impl LotusWaylandState {
         };
         match status {
             1 => self.emit_pointer_lock(true),
-            0 => {
-                // Real client unlock. Overlay pointer-leave also reports inactive
-                // for a persistent confine; that one is marked restore_pointer_lock
-                // and must not drop the match shoe.
-                if !self.host_game_mode && self.restore_pointer_lock {
-                    return;
-                }
-                self.restore_pointer_lock = false;
-                self.emit_pointer_lock(false);
-            }
-            -1 => {
-                // Oneshot destroyed. Overlay pointer leave does this while the
-                // match is still locked; keep the shoe so F12 can re-grab.
-                // A real teardown (hero select, leave match) happens in game
-                // mode with no restore pending.
-                if self.restore_pointer_lock || !self.host_game_mode {
-                    return;
-                }
-                if self.host_game_mode && self.last_pointer_focus.as_ref() == Some(surface) {
+            _ => {
+                if !self.host_game_mode
+                    || (self.host_game_mode
+                        && self.last_pointer_focus.as_ref() == Some(surface)
+                        && self.surface_is_primary(surface))
+                {
                     self.emit_pointer_lock(false);
                 }
             }
-            _ => {}
         }
     }
 
@@ -763,9 +928,9 @@ impl LotusWaylandState {
         }
     }
 
-    /// Keyboard focus for a pane using the same surface resolution as pointer.
+    /// Keyboard focus for a pane's toplevel surface.
     pub fn focus_keyboard_pane(&mut self, pane_id: &str) {
-        let Some(surface) = self.surface_for_pane(pane_id) else {
+        let Some(surface) = self.toplevel_surface_for_pane(pane_id) else {
             return;
         };
         self.set_focus_surface(Some(surface));
@@ -798,93 +963,39 @@ impl LotusWaylandState {
             );
             pointer.frame(self);
         }
-        // Do NOT emit NestedPointerLock(false) here — host-initiated leave must not
-        // wipe the game's sticky lock shoe while the user is in overlay.
     }
 
-    /// Deactivate pointer-constraints on the primary/game surface without clearing the
-    /// host sticky lock shoe (`last_emitted_pointer_lock` stays put for re-wear).
+    /// Deactivate active pointer-constraints on the primary/game surface and
+    /// notify the host that the pointer is honestly unlocked.
     pub fn deactivate_primary_pointer_constraints(&mut self) {
-        let Some(pointer) = self.seat.get_pointer() else {
-            return;
-        };
-        let primary_id = {
-            let panes = self.pane_registrations.lock();
-            panes
-                .iter()
-                .find(|p| p.is_primary)
-                .map(|p| p.pane_id.clone())
-        };
-        let Some(pane_id) = primary_id else {
-            return;
-        };
-        let Some(surface) = self.surface_for_pane(&pane_id) else {
-            return;
-        };
-        with_pointer_constraint(&surface, &pointer, |constraint| {
-            if let Some(c) = constraint {
-                if c.is_active() {
-                    c.deactivate();
-                }
-            }
-        });
-    }
-
-    /// Keep / restore pointer focus on the primary game surface without forcing
-    /// constraints. Used while overlay chrome owns the *host* seat so the game
-    /// nest client still believes it is focused and keeps cursor/lock shoes live.
-    pub fn reseat_primary_pointer_focus(&mut self) {
-        let Some(pointer) = self.seat.get_pointer() else {
-            return;
-        };
-        let primary_id = {
-            let panes = self.pane_registrations.lock();
-            panes
-                .iter()
-                .find(|p| p.is_primary)
-                .map(|p| p.pane_id.clone())
-        };
-        let Some(pane_id) = primary_id else {
-            return;
-        };
-        let Some(surface) = self.surface_for_pane(&pane_id) else {
-            return;
-        };
-        let (nw, nh) = (
-            self.target_size.0.max(1) as f64,
-            self.target_size.1.max(1) as f64,
-        );
-        let raw = self
-            .last_primary_pointer_pos
-            .unwrap_or_else(|| pointer.current_location());
-        let location = Point::from((
-            raw.x.clamp(0.0, (nw - 1.0).max(0.0)),
-            raw.y.clamp(0.0, (nh - 1.0).max(0.0)),
-        ));
-        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-        let now_ms = self.now_ms();
-        let surface_origin = Point::from((0.0, 0.0));
-        self.last_pointer_focus = Some(surface.clone());
-        self.last_primary_pointer_pos = Some(location);
-        pointer.motion(
-            self,
-            Some((surface.clone(), surface_origin)),
-            &smithay::input::pointer::MotionEvent {
-                location,
-                serial,
-                time: now_ms,
+        if let (Some(pointer), Some(primary_id)) = (
+            self.seat.get_pointer(),
+            {
+                let panes = self.pane_registrations.lock();
+                panes
+                    .iter()
+                    .find(|p| p.is_primary)
+                    .map(|p| p.pane_id.clone())
             },
-        );
-        pointer.frame(self);
-        // Reflect client lock/cursor state into host shoes — do not force-activate.
-        self.sync_pointer_lock_for_surface(&surface);
+        ) {
+            if let Some(surface) = self.toplevel_surface_for_pane(&primary_id) {
+                with_pointer_constraint(&surface, &pointer, |constraint| {
+                    if let Some(c) = constraint {
+                        if c.is_active() {
+                            c.deactivate();
+                        }
+                    }
+                });
+            }
+        }
+        self.emit_pointer_lock(false);
     }
 
     /// Re-seat the primary pointer after overlay→game (F12).
     ///
-    /// Enters the game surface and restores a still-present lock/confine so FPS
-    /// relative aim works without click-to-recapture. Does not invent a lock the
-    /// client already unlocked (OW menu / character select).
+    /// Enters the game surface at a safe interior coordinate and reflects the
+    /// live `zwp_pointer_constraints` state honestly (never fabricates a grab
+    /// when no constraint exists).
     pub fn reactivate_primary_pointer_constraints(&mut self) {
         if !self.host_game_mode {
             return;
@@ -902,23 +1013,14 @@ impl LotusWaylandState {
         let Some(pane_id) = primary_id else {
             return;
         };
-        let Some(surface) = self.surface_for_pane(&pane_id) else {
+        let Some(surface) = self.toplevel_surface_for_pane(&pane_id) else {
             return;
         };
-        // Seat must be on the game surface before activate. Prefer last nest
-        // coords (or preserved seat location) — center warps soft-cursor UIs and
-        // made OW/RoR2 feel unbound until click/pause.
         let (nw, nh) = (
             self.target_size.0.max(1) as f64,
             self.target_size.1.max(1) as f64,
         );
-        let raw = self
-            .last_primary_pointer_pos
-            .unwrap_or_else(|| pointer.current_location());
-        let location = Point::from((
-            raw.x.clamp(0.0, (nw - 1.0).max(0.0)),
-            raw.y.clamp(0.0, (nh - 1.0).max(0.0)),
-        ));
+        let location = clamp_interior_pointer_pos(self.last_primary_pointer_pos, nw, nh);
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         let now_ms = self.now_ms();
         let surface_origin = Point::from((0.0, 0.0));
@@ -933,63 +1035,23 @@ impl LotusWaylandState {
                 time: now_ms,
             },
         );
-        // Only re-activate when sticky shoes say the client still wants a lock
-        // (oneshot destroyed on a brief leave). Never force-activate a constraint
-        // the client explicitly unlocked for menu/character select.
         let mut activated = false;
-        let want_lock = self.last_emitted_pointer_lock;
         with_pointer_constraint(&surface, &pointer, |constraint| {
             if let Some(c) = constraint {
-                if want_lock && !c.is_active() {
+                if !c.is_active() {
                     c.activate();
                 }
                 activated = c.is_active();
             }
         });
         pointer.frame(self);
-        if activated {
-            // Force host shoe re-wear after seat enter (grab after focus).
-            self.restore_pointer_lock = false;
-            self.last_emitted_pointer_lock = false;
-            self.emit_pointer_lock(true);
-        } else if self.restore_pointer_lock {
-            // Oneshot was destroyed when the overlay took the pointer. Bounce
-            // focus so the client asks again, and re-grab the host now.
-            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            let now_ms = self.now_ms();
-            pointer.motion(
-                self,
-                None,
-                &smithay::input::pointer::MotionEvent {
-                    location,
-                    serial,
-                    time: now_ms,
-                },
-            );
-            pointer.frame(self);
-            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            pointer.motion(
-                self,
-                Some((surface.clone(), surface_origin)),
-                &smithay::input::pointer::MotionEvent {
-                    location,
-                    serial,
-                    time: now_ms,
-                },
-            );
-            pointer.frame(self);
-            self.last_pointer_focus = Some(surface);
-            self.last_emitted_pointer_lock = false;
-            self.emit_pointer_lock(true);
-        } else {
-            self.sync_pointer_lock_for_surface(&surface);
-        }
+        self.emit_pointer_lock(activated);
     }
 
     /// Drop seat focus if it currently points at a surface owned by `pane_id`.
     pub fn clear_focus_if_pane(&mut self, pane_id: &str) {
         let focused_on_pane = self.focused_surface.as_ref().and_then(|s| {
-            let sid = s.id().protocol_id();
+            let sid = unique_surface_id(s);
             self.surface_to_pane
                 .lock()
                 .get(&sid)
@@ -1047,6 +1109,7 @@ impl LotusWaylandState {
             }
         }
         if !visible {
+            self.dismiss_popups_for_pane(pane_id, false);
             self.clear_focus_if_pane(pane_id);
         }
     }
@@ -1073,6 +1136,9 @@ impl LotusWaylandState {
     /// Tell a pane's clients they are (or are not) the activated / focused window.
     /// Discord gates desktop notifications on this.
     pub fn set_pane_activated(&mut self, pane_id: &str, activated: bool) {
+        if !activated {
+            self.dismiss_popups_for_pane(pane_id, false);
+        }
         if let Some(stack) = self.pane_toplevel_stacks.get(pane_id) {
             for &top_id in stack {
                 if let Some(top) = self.toplevel_surfaces.get(&top_id) {
@@ -1108,26 +1174,107 @@ impl LotusWaylandState {
         }
     }
 
-    fn surface_for_pane(&self, pane_id: &str) -> Option<WlSurface> {
-        let s2p = self.surface_to_pane.lock();
-        // Prefer the newest popup/menu surface for this pane when present.
-        let mut popup_ids: Vec<u32> = self
-            .popup_surfaces
-            .keys()
-            .filter(|id| s2p.get(id).map(|p| p.as_str()) == Some(pane_id))
-            .copied()
-            .collect();
-        popup_ids.sort_unstable();
-        if let Some(&top_popup) = popup_ids.last() {
-            if let Some(surf) = self.known_surfaces.get(&top_popup) {
-                return Some(surf.clone());
+    fn toplevel_declared_min_size(surface: &WlSurface) -> (u32, u32) {
+        with_states(surface, |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            let m = cached.current().min_size;
+            (m.w.max(0) as u32, m.h.max(0) as u32)
+        })
+    }
+
+    fn pane_dock_info(&self, pane_id: &str) -> Option<((u32, u32), bool, bool)> {
+        let panes = self.pane_registrations.lock();
+        panes
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .map(|p| (p.target_size, p.is_primary, p.follow_dock))
+    }
+
+    fn configure_size_for_toplevel(
+        &self,
+        pane_id: &str,
+        surface: &WlSurface,
+        dock_size: (u32, u32),
+    ) -> (u32, u32) {
+        if let Some((_, is_primary, follow_dock)) = self.pane_dock_info(pane_id) {
+            if !is_primary && follow_dock {
+                let min_size = Self::toplevel_declared_min_size(surface);
+                return aspect_matched_configure_size(dock_size, min_size);
             }
         }
-        drop(s2p);
+        dock_size
+    }
+
+    fn pane_target_size(&self, pane_id: &str) -> (u32, u32) {
         if let Some(stack) = self.pane_toplevel_stacks.get(pane_id) {
             if let Some(&top_id) = stack.last() {
+                if let Some(&cfg) = self.last_toplevel_configure.get(&top_id) {
+                    return cfg;
+                }
+            }
+        }
+        let panes = self.pane_registrations.lock();
+        panes
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .map(|p| p.target_size)
+            .unwrap_or(self.target_size)
+    }
+
+    fn window_geometry_offset(surface: &WlSurface) -> (i32, i32) {
+        with_states(surface, |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            cached
+                .current()
+                .geometry
+                .map(|g| (g.loc.x, g.loc.y))
+                .unwrap_or((0, 0))
+        })
+    }
+
+    fn surface_accepts_pointer_at(surface: &WlSurface, local_x: f64, local_y: f64) -> bool {
+        with_states(surface, |states| {
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            match &attrs.current().input_region {
+                None => true,
+                Some(region) => region.contains((local_x.floor() as i32, local_y.floor() as i32)),
+            }
+        })
+    }
+
+    fn request_pane_redraw(&self, pane_id: &str) {
+        crate::app::NESTED_REDRAW_GEN.fetch_add(1, Ordering::SeqCst);
+        let is_primary = {
+            let panes = self.pane_registrations.lock();
+            panes
+                .iter()
+                .find(|p| p.pane_id == pane_id)
+                .map(|p| p.is_primary)
+                .unwrap_or(false)
+        };
+        let wake = is_primary
+            || !self.host_game_mode
+            || !crate::pacing::game_commit_fresh(std::time::Duration::from_millis(
+                crate::pacing::PACING_IDLE_MS,
+            ));
+        if wake && !crate::app::NESTED_REDRAW_PENDING.swap(true, Ordering::SeqCst) {
+            if let Some(proxy) = crate::app::EVENT_LOOP_PROXY.get() {
+                let _ = proxy.send_event(crate::app::EngineCommand::RedrawWindow(
+                    self.window_id.clone(),
+                ));
+            } else {
+                crate::app::NESTED_REDRAW_PENDING.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn toplevel_surface_for_pane(&self, pane_id: &str) -> Option<WlSurface> {
+        if let Some(stack) = self.pane_toplevel_stacks.get(pane_id) {
+            for &top_id in stack.iter().rev() {
                 if let Some(surf) = self.known_surfaces.get(&top_id) {
-                    return Some(surf.clone());
+                    if surf.alive() {
+                        return Some(surf.clone());
+                    }
                 }
             }
         }
@@ -1142,14 +1289,147 @@ impl LotusWaylandState {
         if sid == u32::MAX {
             return None;
         }
-        self.known_surfaces.get(&sid).cloned()
+        self.known_surfaces.get(&sid).filter(|s| s.alive()).cloned()
+    }
+
+    /// Resolve `(target_surface, surface_origin, is_popup)` for pointer coordinates in `pane_id`.
+    fn pointer_target_for_pane(
+        &self,
+        pane_id: &str,
+        x: f64,
+        y: f64,
+    ) -> Option<(WlSurface, Point<f64, Logical>, bool)> {
+        for &pid in self.popup_order.iter().rev() {
+            let Some(rec) = self.popup_records.get(&pid) else {
+                continue;
+            };
+            if rec.pane_id != pane_id || !rec.mapped || rec.dismissed || !rec.surface.alive() {
+                continue;
+            }
+            let (rx, ry) = rec.render_origin();
+            let (rw, rh) = rec.hit_size();
+            let fx = rx as f64;
+            let fy = ry as f64;
+            if x >= fx && x < fx + rw as f64 && y >= fy && y < fy + rh as f64 {
+                let wl = rec.surface.wl_surface();
+                if Self::surface_accepts_pointer_at(wl, x - fx, y - fy) {
+                    return Some((wl.clone(), Point::from((fx, fy)), true));
+                }
+            }
+        }
+        self.toplevel_surface_for_pane(pane_id)
+            .map(|surf| (surf, Point::from((0.0, 0.0)), false))
+    }
+
+    fn has_active_grabbed_popup(&self, pane_id: &str) -> bool {
+        self.popup_records.values().any(|rec| {
+            rec.pane_id == pane_id && rec.grabbed && !rec.dismissed && rec.surface.alive()
+        })
+    }
+
+    /// Dismiss active popups on `pane_id` from top-most to bottom-most.
+    /// Returns `true` if at least one popup was dismissed.
+    pub fn dismiss_popups_for_pane(&mut self, pane_id: &str, grabbed_only: bool) -> bool {
+        let to_dismiss: Vec<u32> = self
+            .popup_order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|id| {
+                self.popup_records.get(id).is_some_and(|rec| {
+                    rec.pane_id == pane_id
+                        && !rec.dismissed
+                        && (!grabbed_only || rec.grabbed)
+                })
+            })
+            .collect();
+        if to_dismiss.is_empty() {
+            return false;
+        }
+        let mut dismissed_any = false;
+        for pid in to_dismiss {
+            if let Some(rec) = self.popup_records.get_mut(&pid) {
+                if rec.surface.alive() {
+                    rec.surface.send_popup_done();
+                }
+                rec.dismissed = true;
+                rec.mapped = false;
+                dismissed_any = true;
+                if self
+                    .last_pointer_focus
+                    .as_ref()
+                    .is_some_and(|s| unique_surface_id(s) == pid)
+                {
+                    self.last_pointer_focus = None;
+                }
+                let _ = self.event_sender.send(WaylandEvent::PopupUnmapped {
+                    pane_id: pane_id.to_string(),
+                    surface_id: pid,
+                });
+            }
+        }
+        if dismissed_any {
+            self.request_pane_redraw(pane_id);
+        }
+        dismissed_any
+    }
+
+    pub fn dismiss_all_grabbed_popups_except(&mut self, keep_pane_id: Option<&str>) {
+        let panes_to_dismiss: Vec<String> = {
+            let mut list = Vec::new();
+            for rec in self.popup_records.values() {
+                if rec.grabbed
+                    && !rec.dismissed
+                    && keep_pane_id != Some(rec.pane_id.as_str())
+                    && !list.contains(&rec.pane_id)
+                {
+                    list.push(rec.pane_id.clone());
+                }
+            }
+            list
+        };
+        for pid in panes_to_dismiss {
+            self.dismiss_popups_for_pane(&pid, true);
+        }
+    }
+
+    fn cleanup_popup(&mut self, surface_id: u32) {
+        self.popup_order.retain(|&id| id != surface_id);
+        self.known_surfaces.remove(&surface_id);
+        self.surface_to_pane.lock().remove(&surface_id);
+        self.buffer_holds.remove(&surface_id);
+        self.last_toplevel_configure.remove(&surface_id);
+        if self
+            .last_pointer_focus
+            .as_ref()
+            .is_some_and(|s| unique_surface_id(s) == surface_id)
+        {
+            self.last_pointer_focus = None;
+        }
+        let Some(rec) = self.popup_records.remove(&surface_id) else {
+            return;
+        };
+        if self
+            .focused_surface
+            .as_ref()
+            .is_some_and(|s| unique_surface_id(s) == surface_id)
+        {
+            let fallback = self.toplevel_surface_for_pane(&rec.pane_id);
+            self.set_focus_surface(fallback);
+        }
+        let _ = self.event_sender.send(WaylandEvent::PopupDestroyed {
+            pane_id: rec.pane_id.clone(),
+            surface_id,
+        });
+        self.request_pane_redraw(&rec.pane_id);
+        debug!(
+            "[lotus-nest] popup surface {} cleaned up on pane '{}'",
+            surface_id, rec.pane_id
+        );
     }
 
     fn now_ms(&self) -> u32 {
-        (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() & 0xFFFFFFFF) as u32
+        (crate::pacing::clock_monotonic_ns() / 1_000_000) as u32
     }
 
     /// Docked slot configure: size hint + fully tiled so Chromium/Electron disable
@@ -1172,13 +1452,26 @@ impl LotusWaylandState {
         }
     }
 
-    /// Push an xdg_toplevel configure for a pane so the client matches `target_size`.
+    /// Push an xdg_toplevel configure for a pane so the client matches `target_size`
+    /// (scaled up aspect-matched for non-primary `follow_dock` overlays whose `min_size`
+    /// exceeds the dock rect).
     pub fn reconfigure_pane_size(&mut self, pane_id: &str, width: u32, height: u32) {
-        if let Some(stack) = self.pane_toplevel_stacks.get(pane_id) {
-            for &top_id in stack {
-                if let Some(top) = self.toplevel_surfaces.get(&top_id) {
+        let is_primary = self
+            .pane_dock_info(pane_id)
+            .map(|(_, primary, _)| primary)
+            .unwrap_or(false);
+        let allow_activated = is_primary || !self.host_game_mode;
+        if let Some(top_ids) = self.pane_toplevel_stacks.get(pane_id).cloned() {
+            for top_id in top_ids {
+                if let Some(top) = self.toplevel_surfaces.get(&top_id).cloned() {
+                    let cfg = self.configure_size_for_toplevel(
+                        pane_id,
+                        top.wl_surface(),
+                        (width, height),
+                    );
+                    self.last_toplevel_configure.insert(top_id, cfg);
                     top.with_pending_state(|s| {
-                        Self::set_docked_toplevel_states(s, (width, height), true);
+                        Self::set_docked_toplevel_states(s, cfg, allow_activated);
                     });
                     top.send_configure();
                 }
@@ -1197,15 +1490,15 @@ impl LotusWaylandState {
         }
     }
 
-    /// Focus a pane's active surface and deliver pointer motion in one event-loop tick.
+    /// Focus a pane's active surface (popup if hovered over its rect, else toplevel)
+    /// and deliver pointer motion in one event-loop tick.
     ///
-    /// Smithay's focus tuple is `(surface, surface_origin_in_global_space)`. Pane-local
-    /// input treats each surface as originating at (0,0); surface-local pointer coords are
-    /// then `location - origin`. Passing the pointer position as the origin (as we used to)
-    /// made clients see ~`(0,0)` or a fixed enter-point offset — matching Discord hover
-    /// appearing far up/left of the real cursor.
+    /// Smithay's focus tuple is `(surface, surface_origin_in_global_space)`. Toplevel
+    /// surfaces originate at `(0,0)`; popups originate at their positioned `(rx, ry)`
+    /// offset in pane-local logical coordinates so Smithay computes `location - origin`.
     pub fn dispatch_pointer_motion_to_pane(&mut self, pane_id: &str, x: f64, y: f64) {
-        let Some(surface) = self.surface_for_pane(pane_id) else {
+        let Some((surface, surface_origin, _is_popup)) = self.pointer_target_for_pane(pane_id, x, y)
+        else {
             return;
         };
         // Record before motion — cursor_image may fire during enter and must not
@@ -1216,7 +1509,6 @@ impl LotusWaylandState {
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         let now_ms = self.now_ms();
         let location = Point::from((x, y));
-        let surface_origin = Point::from((0.0, 0.0));
         let allow_constraints = self.host_game_mode && self.surface_is_primary(&surface);
         if self.surface_is_primary(&surface) {
             self.last_primary_pointer_pos = Some(location);
@@ -1253,12 +1545,24 @@ impl LotusWaylandState {
         button: u32,
         pressed: bool,
     ) {
+        if !pressed && self.swallowed_dismiss_button == Some(button) {
+            self.swallowed_dismiss_button = None;
+            return;
+        }
+        let target = self.pointer_target_for_pane(pane_id, x, y);
+        let hits_popup = target.as_ref().is_some_and(|t| t.2);
+        if pressed && !hits_popup && self.has_active_grabbed_popup(pane_id) {
+            self.dismiss_popups_for_pane(pane_id, true);
+            self.swallowed_dismiss_button = Some(button);
+            self.dispatch_pointer_motion_to_pane(pane_id, x, y);
+            return;
+        }
         // Skip absolute re-motion only for a locked *primary* aim path. Discord /
         // Chromium always need fresh enter coords (stale 0,0 → CSD resize / dead clicks).
         // `last_emitted_pointer_lock` is a sticky game shoe and stays true in overlay.
-        let already_focused = self
-            .surface_for_pane(pane_id)
-            .is_some_and(|s| self.last_pointer_focus.as_ref() == Some(&s));
+        let already_focused = target
+            .as_ref()
+            .is_some_and(|(s, _, _)| self.last_pointer_focus.as_ref() == Some(s));
         let is_primary = self
             .pane_registrations
             .lock()
@@ -1270,13 +1574,13 @@ impl LotusWaylandState {
         if !skip_motion {
             self.dispatch_pointer_motion_to_pane(pane_id, x, y);
         }
-        // Click acquires keyboard focus (normal WM behavior).
+        // Click acquires keyboard focus on the pane's toplevel (keep toplevel focused
+        // so Chromium routes keys to its own active popup without blurring on close).
         if pressed {
-            if let Some(surface) = self.surface_for_pane(pane_id) {
-                self.focused_surface = Some(surface.clone());
-                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    keyboard.set_focus(self, Some(surface), serial);
+            if let Some(surface) = self.toplevel_surface_for_pane(pane_id) {
+                let changed = self.focused_surface.as_ref() != Some(&surface);
+                if changed {
+                    self.set_focus_surface(Some(surface));
                 }
             }
         }
@@ -1312,8 +1616,8 @@ impl LotusWaylandState {
         wheel: bool,
     ) {
         let already_focused = self
-            .surface_for_pane(pane_id)
-            .is_some_and(|s| self.last_pointer_focus.as_ref() == Some(&s));
+            .pointer_target_for_pane(pane_id, x, y)
+            .is_some_and(|(s, _, _)| self.last_pointer_focus.as_ref() == Some(&s));
         if !already_focused {
             self.dispatch_pointer_motion_to_pane(pane_id, x, y);
         }
@@ -1343,7 +1647,7 @@ impl LotusWaylandState {
     }
 
     pub fn dispatch_keyboard_to_pane(&mut self, pane_id: &str, keycode: u32, pressed: bool) {
-        let Some(surface) = self.surface_for_pane(pane_id) else {
+        let Some(surface) = self.toplevel_surface_for_pane(pane_id) else {
             return;
         };
         let focus_changed = self
@@ -1377,6 +1681,125 @@ impl LotusWaylandState {
             );
         }
     }
+
+    /// Host text-input-v3 commit. The nested client only has `wl_keyboard`, so
+    /// each character is a press/release of the keymap key that produces it.
+    pub fn dispatch_text_to_pane(&mut self, pane_id: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(surface) = self.toplevel_surface_for_pane(pane_id) else {
+            return;
+        };
+        let focus_changed = self
+            .focused_surface
+            .as_ref()
+            .map(|s| s != &surface)
+            .unwrap_or(true);
+        self.focused_surface = Some(surface.clone());
+        let Some(mut keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if focus_changed {
+            let focus_serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(self, Some(surface), focus_serial);
+        }
+        let strokes = keyboard.with_xkb_state(self, |ctx| {
+            let xkb = ctx.xkb().lock().unwrap();
+            let layout = xkb.active_layout().0;
+            // Keymap stays borrowed only for this lookup. `input` locks the same state.
+            let keymap = unsafe { xkb.keymap() };
+            let mut out = Vec::with_capacity(text.chars().count());
+            for ch in text.chars() {
+                out.push(keymap_stroke(keymap, layout, ch));
+            }
+            out
+        });
+        let now_ms = self.now_ms();
+        for stroke in strokes.into_iter().flatten() {
+            self.tap_keymap_stroke(&keyboard, stroke, now_ms);
+        }
+    }
+
+    fn tap_keymap_stroke(
+        &mut self,
+        keyboard: &smithay::input::keyboard::KeyboardHandle<Self>,
+        stroke: KeymapStroke,
+        now_ms: u32,
+    ) {
+        use smithay::backend::input::KeyState;
+        use smithay::input::keyboard::{FilterResult, Keycode};
+        // evdev+8. Level 1 is Shift, level 2 is AltGr on a standard layout.
+        const SHIFT: u32 = 42 + 8;
+        const ALTGR: u32 = 100 + 8;
+        let mut mods = [0u32; 2];
+        let mut n = 0usize;
+        if stroke.level >= 1 && stroke.keycode != SHIFT {
+            mods[n] = SHIFT;
+            n += 1;
+        }
+        if stroke.level >= 2 && stroke.keycode != ALTGR {
+            mods[n] = ALTGR;
+            n += 1;
+        }
+        let tap = |this: &mut Self, keycode: u32, pressed: bool| {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+            keyboard.input(this, Keycode::new(keycode), state, serial, now_ms, |_, _, _| {
+                FilterResult::<()>::Forward
+            });
+        };
+        for i in 0..n {
+            tap(self, mods[i], true);
+        }
+        tap(self, stroke.keycode, true);
+        tap(self, stroke.keycode, false);
+        for i in (0..n).rev() {
+            tap(self, mods[i], false);
+        }
+    }
+}
+
+struct KeymapStroke {
+    keycode: u32,
+    level: u32,
+}
+
+fn keymap_stroke(
+    keymap: &smithay::input::keyboard::xkb::Keymap,
+    layout: u32,
+    ch: char,
+) -> Option<KeymapStroke> {
+    use smithay::input::keyboard::xkb::{self, Keycode, Keysym};
+    let want = match ch {
+        '\n' | '\r' => Keysym::new(0xff0d),
+        '\t' => Keysym::new(0xff09),
+        '\u{8}' | '\u{7f}' => Keysym::new(0xff08),
+        _ => xkb::utf32_to_keysym(ch as u32),
+    };
+    if want.raw() == 0 {
+        return None;
+    }
+    let min = keymap.min_keycode().raw();
+    let max = keymap.max_keycode().raw();
+    for code in min..=max {
+        let key = Keycode::new(code);
+        let levels = keymap.num_levels_for_key(key, layout).min(3);
+        for level in 0..levels {
+            if keymap
+                .key_get_syms_by_level(key, layout, level)
+                .iter()
+                .any(|sym| *sym == want)
+            {
+                return Some(KeymapStroke {
+                    keycode: code,
+                    level,
+                });
+            }
+        }
+    }
+    debug!("[lotus-nest] text-input char U+{:04X} has no keymap key", ch as u32);
+    None
 }
 
 // 1. Compositor protocol handler
@@ -1396,7 +1819,7 @@ impl CompositorHandler for LotusWaylandState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        let surface_id = surface.id().protocol_id();
+        let surface_id = unique_surface_id(surface);
         self.known_surfaces.insert(surface_id, surface.clone());
 
         // Track buffer state the way smithay desktop helpers expect. Harmless for our
@@ -1407,6 +1830,7 @@ impl CompositorHandler for LotusWaylandState {
         // nor should their buffer updates be treated as application window frames.
         let role = smithay::wayland::compositor::get_role(surface);
         let is_cursor = role == Some(CURSOR_IMAGE_ROLE);
+        let is_popup = self.popup_records.contains_key(&surface_id) || role == Some("xdg_popup");
 
         // Cursor bitmap updates — Wine/Xwayland often hides via NULL/transparent buffer
         // commit and restores by attaching a real buffer + commit *without* set_cursor.
@@ -1420,7 +1844,7 @@ impl CompositorHandler for LotusWaylandState {
         // buffer. Importing it as the pane frame stretches the cursor image to
         // the window for 1–2 frames — the screen-tall flash when the pointer
         // enters Ghostty off a resize grip.
-        if !is_active_cursor && Self::is_unroled_pointer_buffer(surface) {
+        if !is_active_cursor && !is_popup && Self::is_unroled_pointer_buffer(surface) {
             Self::take_frame_callbacks(surface, &self.pending_frame_callbacks);
             return;
         }
@@ -1440,13 +1864,94 @@ impl CompositorHandler for LotusWaylandState {
             return;
         }
 
+        if is_popup {
+            let popup_buf_dims = with_renderer_surface_state(surface, |state| {
+                let wl_buf = state.buffer()?;
+                if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(wl_buf) {
+                    Some((dmabuf.width().max(0) as u32, dmabuf.height().max(0) as u32))
+                } else {
+                    smithay::wayland::shm::with_buffer_contents(wl_buf, |_ptr, _len, data| {
+                        (data.width.max(0) as u32, data.height.max(0) as u32)
+                    })
+                    .ok()
+                }
+            })
+            .flatten();
+
+            if popup_buf_dims.is_none() {
+                Self::take_frame_callbacks(surface, &self.pending_frame_callbacks);
+                let pane_id = self.popup_records.get_mut(&surface_id).map(|rec| {
+                    rec.mapped = false;
+                    rec.pane_id.clone()
+                });
+                if self
+                    .last_pointer_focus
+                    .as_ref()
+                    .is_some_and(|s| unique_surface_id(s) == surface_id)
+                {
+                    self.last_pointer_focus = None;
+                }
+                if let Some(pane_id) = pane_id {
+                    let _ = self.event_sender.send(WaylandEvent::PopupUnmapped {
+                        pane_id: pane_id.clone(),
+                        surface_id,
+                    });
+                    self.request_pane_redraw(&pane_id);
+                }
+                return;
+            }
+
+            let (bw, bh) = popup_buf_dims.unwrap();
+            let (gx, gy) = Self::window_geometry_offset(surface);
+            let mut dismissed_popup = false;
+            let mut config_update: Option<(String, i32, i32, u32, u32)> = None;
+            if let Some(rec) = self.popup_records.get_mut(&surface_id) {
+                if rec.dismissed {
+                    dismissed_popup = true;
+                } else {
+                    let prev_origin = rec.render_origin();
+                    let prev_dims = (rec.buf_w, rec.buf_h);
+                    let was_mapped = rec.mapped;
+                    rec.geo_offset_x = gx;
+                    rec.geo_offset_y = gy;
+                    rec.buf_w = bw;
+                    rec.buf_h = bh;
+                    rec.mapped = true;
+                    let new_origin = rec.render_origin();
+                    if !was_mapped || prev_origin != new_origin || prev_dims != (bw, bh) {
+                        config_update = Some((
+                            rec.pane_id.clone(),
+                            new_origin.0,
+                            new_origin.1,
+                            bw,
+                            bh,
+                        ));
+                    }
+                }
+            }
+            if dismissed_popup {
+                Self::take_frame_callbacks(surface, &self.pending_frame_callbacks);
+                return;
+            }
+            if let Some((pane_id, rx, ry, width, height)) = config_update {
+                let _ = self.event_sender.send(WaylandEvent::PopupConfigured {
+                    pane_id,
+                    surface_id,
+                    x: rx,
+                    y: ry,
+                    width,
+                    height,
+                });
+            }
+        }
+
         // Dynamic surface-to-pane mapping if not yet registered and not a cursor
-        if !is_cursor {
+        if !is_cursor && !is_popup {
             let mut s2p = self.surface_to_pane.lock();
             if !s2p.contains_key(&surface_id) {
                 // Check if surface is a subsurface of an existing parent
                 let parent_pane = smithay::wayland::compositor::get_parent(surface)
-                    .and_then(|p| s2p.get(&p.id().protocol_id()).cloned());
+                    .and_then(|p| s2p.get(&unique_surface_id(&p)).cloned());
 
                 // Or check connection client tag
                 let client_pane = surface.client().and_then(|c| {
@@ -1465,22 +1970,67 @@ impl CompositorHandler for LotusWaylandState {
                 };
                 if let Some(pos) = matched_pos {
                     let pane = &mut panes[pos];
-                    if pane.surface_id.load(Ordering::SeqCst) == u32::MAX {
-                        pane.surface_id.store(surface_id, Ordering::SeqCst);
-                    }
-                    // Don't flip active on every untagged commit — Steam helpers would win.
-                    // Size-based promotion happens in pump_frames; only seed if empty.
-                    if pane.active_surface_id.load(Ordering::SeqCst) == u32::MAX {
-                        pane.active_surface_id.store(surface_id, Ordering::SeqCst);
+                    let is_transient = self.splash_or_override_surfaces.lock().contains(&surface_id)
+                        || self
+                            .x11_surfaces
+                            .get(&surface_id)
+                            .is_some_and(Self::is_splash_or_override_redirect);
+                    if !is_transient {
+                        if pane.surface_id.load(Ordering::SeqCst) == u32::MAX {
+                            pane.surface_id.store(surface_id, Ordering::SeqCst);
+                        }
+                        // Don't flip active on every untagged commit — Steam helpers would win.
+                        // Size-based promotion happens in pump_frames; only seed if empty.
+                        if pane.active_surface_id.load(Ordering::SeqCst) == u32::MAX {
+                            pane.active_surface_id.store(surface_id, Ordering::SeqCst);
+                        }
                     }
                     s2p.insert(surface_id, pane.pane_id.clone());
-                    debug!("[lotus-nest] dynamically assigned committed surface {} to pane '{}'", surface_id, pane.pane_id);
+                    debug!("[lotus-nest] dynamically assigned committed surface {} to pane '{}' (transient={})", surface_id, pane.pane_id, is_transient);
                 }
             }
         }
 
-        if !is_cursor && self.focused_surface.is_none() {
+        if !is_cursor
+            && !is_popup
+            && self.focused_surface.is_none()
+            && (self.host_game_mode || !self.surface_is_primary(surface))
+        {
             self.set_focus_surface(Some(surface.clone()));
+        }
+
+        if !is_cursor && !is_popup {
+            if let Some(top) = self.toplevel_surfaces.get(&surface_id).cloned() {
+                let pane_id = self.surface_to_pane.lock().get(&surface_id).cloned();
+                if let Some(pane_id) = pane_id {
+                    if let Some((dock_size, false, true)) = self.pane_dock_info(&pane_id) {
+                        let declared_min = Self::toplevel_declared_min_size(surface);
+                        let want = aspect_matched_configure_size(dock_size, declared_min);
+                        if self.last_toplevel_configure.get(&surface_id) != Some(&want) {
+                            self.last_toplevel_configure.insert(surface_id, want);
+                            top.with_pending_state(|s| {
+                                s.size = Some((want.0 as i32, want.1 as i32).into());
+                                s.states.set(xdg_toplevel::State::TiledLeft);
+                                s.states.set(xdg_toplevel::State::TiledRight);
+                                s.states.set(xdg_toplevel::State::TiledTop);
+                                s.states.set(xdg_toplevel::State::TiledBottom);
+                            });
+                            top.send_configure();
+                            info!(
+                                "[lotus-nest] aspect-matched toplevel {} on pane '{}' to {}x{} (dock {}x{}, min {}x{})",
+                                surface_id,
+                                pane_id,
+                                want.0,
+                                want.1,
+                                dock_size.0,
+                                dock_size.1,
+                                declared_min.0,
+                                declared_min.1
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let mut new_presentation_feedbacks = Vec::new();
@@ -1540,10 +2090,15 @@ impl CompositorHandler for LotusWaylandState {
                             Some(buf) => self.track_dma_buffer(surface_id, buf),
                             None => (0, true),
                         };
-                        if fresh {
+                        let waiting_fence = if fresh {
                             let mut desc = DmabufFrameDescriptor::new(surface_id, dmabuf.clone());
                             desc.commit_seq = commit_seq;
-                            let _ = self.event_sender.send(WaylandEvent::FrameCommitted(desc));
+                            self.arm_acquire_fence(desc)
+                        } else {
+                            false
+                        };
+                        if waiting_fence {
+                            self.acquire_wait = true;
                         }
                         // fd cache only. Locked vsync pins the wl_buffer in
                         // `buffer_holds` until a newer frame is presented, so
@@ -1551,7 +2106,7 @@ impl CompositorHandler for LotusWaylandState {
                         // image still being scanned out.
                         let old = self.active_dmabuf.replace(dmabuf.clone());
                         self.previous_dmabuf = old;
-                        (true, !fresh)
+                        (!waiting_fence, !fresh)
                     }
                     Err(dma_err) => {
                         let shm_res = smithay::wayland::shm::with_buffer_contents(
@@ -1563,11 +2118,28 @@ impl CompositorHandler for LotusWaylandState {
                                         (data.stride * data.height) as usize,
                                     )
                                 };
+                                let mut bytes = slice.to_vec();
+                                if data.format
+                                    == wayland_server::protocol::wl_shm::Format::Xrgb8888
+                                {
+                                    let stride_usize = data.stride.max(0) as usize;
+                                    let w_usize = data.width.max(0) as usize;
+                                    let h_usize = data.height.max(0) as usize;
+                                    for row in 0..h_usize {
+                                        let row_start = row * stride_usize;
+                                        for col in 0..w_usize {
+                                            let a_idx = row_start + col * 4 + 3;
+                                            if a_idx < bytes.len() {
+                                                bytes[a_idx] = 255;
+                                            }
+                                        }
+                                    }
+                                }
                                 (
                                     data.width as u32,
                                     data.height as u32,
                                     data.stride as u32,
-                                    slice.to_vec(),
+                                    bytes,
                                 )
                             },
                         );
@@ -1603,62 +2175,48 @@ impl CompositorHandler for LotusWaylandState {
                 }
             });
             let (wake_import, deduped) = imported.unwrap_or((false, false));
-            if self.vsync_fifo() && staged_feedback && (deduped || !wake_import) {
+            let held_for_fence = self.acquire_wait;
+            self.acquire_wait = false;
+            if self.vsync_fifo() && staged_feedback && !held_for_fence && (deduped || !wake_import)
+            {
                 self.presentation_handoff.discard_newest(surface_id);
             }
             if wake_import {
                 // Game-driven present: primary commit wakes host for composite+swap.
                 // Overlay commits piggyback (no independent swap) while the game is live.
                 // FrameDone / wp_presentation fire only AFTER that swap (not here).
-                use std::sync::atomic::Ordering;
-                crate::app::NESTED_REDRAW_GEN.fetch_add(1, Ordering::SeqCst);
-                let is_primary = {
-                    let s2p = self.surface_to_pane.lock();
-                    let panes = self.pane_registrations.lock();
-                    s2p.get(&surface_id)
-                        .and_then(|pid| panes.iter().find(|p| &p.pane_id == pid))
-                        .map(|p| p.is_primary)
-                        .unwrap_or(false)
-                };
-                let wake = if is_primary {
-                    crate::pacing::note_primary_game_commit();
-                    // Constraint may have been destroyed without motion — refresh
-                    // shoes from the primary surface (not Discord hover focus).
-                    if let Some(primary) = {
-                        let panes = self.pane_registrations.lock();
-                        panes
-                            .iter()
-                            .find(|p| p.is_primary)
-                            .map(|p| p.pane_id.clone())
-                    } {
-                        if let Some(surface) = self.surface_for_pane(&primary) {
-                            self.sync_pointer_lock_for_surface(&surface);
-                        }
-                    }
-                    true
-                } else if !self.host_game_mode {
-                    // Overlay mode: Discord/HUD must drive their own presents — piggybacking
-                    // on a live game leaves them FrameDone-starved and visually frozen.
-                    true
-                } else {
-                    // Game mode: overlay commits piggyback on primary unless primary is idle.
-                    !crate::pacing::game_commit_fresh(std::time::Duration::from_millis(
-                        crate::pacing::PACING_IDLE_MS,
-                    ))
-                };
-                if wake && !crate::app::NESTED_REDRAW_PENDING.swap(true, Ordering::SeqCst) {
-                    if let Some(proxy) = crate::app::EVENT_LOOP_PROXY.get() {
-                        let _ = proxy.send_event(crate::app::EngineCommand::RedrawWindow(
-                            self.window_id.clone(),
-                        ));
-                    } else {
-                        crate::app::NESTED_REDRAW_PENDING.store(false, Ordering::SeqCst);
-                    }
-                }
+                // A frame still waiting on its acquire fence wakes from that fd instead.
+                self.wake_for_committed_frame(surface_id);
             }
         }
         // Intentionally do NOT send_frame_callbacks here. Host acks FrameDone only
         // after a real swap so clients (Xwayland/Discord) pace to vsync / VRR.
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        let surface_id = unique_surface_id(surface);
+        if self.popup_records.contains_key(&surface_id) {
+            self.cleanup_popup(surface_id);
+            return;
+        }
+        self.known_surfaces.remove(&surface_id);
+        self.surface_to_pane.lock().remove(&surface_id);
+        self.buffer_holds.remove(&surface_id);
+        self.last_toplevel_configure.remove(&surface_id);
+        if self
+            .last_pointer_focus
+            .as_ref()
+            .is_some_and(|s| unique_surface_id(s) == surface_id)
+        {
+            self.last_pointer_focus = None;
+        }
+        if self
+            .focused_surface
+            .as_ref()
+            .is_some_and(|s| unique_surface_id(s) == surface_id)
+        {
+            self.focused_surface = None;
+        }
     }
 }
 delegate_compositor!(LotusWaylandState);
@@ -1675,7 +2233,7 @@ impl XdgShellHandler for LotusWaylandState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        let surface_id = surface.wl_surface().id().protocol_id();
+        let surface_id = unique_surface_id(surface.wl_surface());
         self.known_surfaces.insert(surface_id, surface.wl_surface().clone());
         self.toplevel_surfaces.insert(surface_id, surface.clone());
 
@@ -1744,8 +2302,20 @@ impl XdgShellHandler for LotusWaylandState {
             Some(false) => !self.host_game_mode,
             None => !self.host_game_mode,
         };
+        let configure_size = owning_pane_id
+            .as_deref()
+            .map(|pid| {
+                self.configure_size_for_toplevel(
+                    pid,
+                    surface.wl_surface(),
+                    assigned_size,
+                )
+            })
+            .unwrap_or(assigned_size);
+        self.last_toplevel_configure
+            .insert(surface_id, configure_size);
         surface.with_pending_state(|state| {
-            Self::set_docked_toplevel_states(state, assigned_size, grant_activated);
+            Self::set_docked_toplevel_states(state, configure_size, grant_activated);
         });
         surface.send_configure();
         if let Some(ref pid) = owning_pane_id {
@@ -1780,10 +2350,11 @@ impl XdgShellHandler for LotusWaylandState {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let surface_id = surface.wl_surface().id().protocol_id();
+        let surface_id = unique_surface_id(surface.wl_surface());
         self.known_surfaces.remove(&surface_id);
         self.toplevel_surfaces.remove(&surface_id);
-        self.toplevels.retain(|t| t.wl_surface().id().protocol_id() != surface_id);
+        self.last_toplevel_configure.remove(&surface_id);
+        self.toplevels.retain(|t| unique_surface_id(t.wl_surface()) != surface_id);
 
         let mut pane_to_notify: Option<(String, u32)> = None;
         let mut new_active_top: Option<ToplevelSurface> = None;
@@ -1804,6 +2375,20 @@ impl XdgShellHandler for LotusWaylandState {
                 });
                 break;
             }
+        }
+        let child_popups: Vec<u32> = self
+            .popup_records
+            .iter()
+            .filter(|(_, rec)| rec.parent_id == surface_id)
+            .map(|(&id, _)| id)
+            .collect();
+        for pid in child_popups {
+            if let Some(rec) = self.popup_records.get(&pid) {
+                if rec.surface.alive() {
+                    rec.surface.send_popup_done();
+                }
+            }
+            self.cleanup_popup(pid);
         }
 
         if let Some((pane_id, next_id)) = pane_to_notify {
@@ -1840,7 +2425,7 @@ impl XdgShellHandler for LotusWaylandState {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
-        let surface_id = surface.wl_surface().id().protocol_id();
+        let surface_id = unique_surface_id(surface.wl_surface());
         let (title, app_id) = get_toplevel_title_and_app_id(&surface);
         let s2p = self.surface_to_pane.lock();
         if let Some(pane_id) = s2p.get(&surface_id) {
@@ -1878,25 +2463,159 @@ impl XdgShellHandler for LotusWaylandState {
         // Atrium owns dock geometry — ignore Chromium CSD resize grabs.
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        let surface_id = surface.wl_surface().id().protocol_id();
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let surface_id = unique_surface_id(surface.wl_surface());
         self.known_surfaces.insert(surface_id, surface.wl_surface().clone());
-        self.popup_surfaces.insert(surface_id, surface.clone());
 
-        if let Some(parent) = surface.get_parent_surface() {
-            let parent_id = parent.id().protocol_id();
-            let mut s2p = self.surface_to_pane.lock();
-            if let Some(pane_id) = s2p.get(&parent_id).cloned() {
-                s2p.insert(surface_id, pane_id.clone());
-                debug!("[lotus-nest] popup surface {} associated with parent {} on pane '{}'", surface_id, parent_id, pane_id);
-            }
+        let parent_surface = surface.get_parent_surface();
+        let parent_id = parent_surface
+            .as_ref()
+            .map(unique_surface_id)
+            .unwrap_or(0);
+
+        let pane_id = {
+            let s2p = self.surface_to_pane.lock();
+            parent_surface
+                .as_ref()
+                .and_then(|p| s2p.get(&unique_surface_id(p)).cloned())
+        }
+        .or_else(|| {
+            surface
+                .wl_surface()
+                .client()
+                .and_then(|c| c.get_data::<ClientState>().and_then(|cs| cs.pane_id.clone()))
+        })
+        .or_else(|| {
+            self.pane_registrations
+                .lock()
+                .iter()
+                .find(|p| p.is_primary)
+                .map(|p| p.pane_id.clone())
+        })
+        .unwrap_or_default();
+
+        if !pane_id.is_empty() {
+            self.surface_to_pane
+                .lock()
+                .insert(surface_id, pane_id.clone());
         }
 
+        let parent_abs = if let Some(parent_rec) = self.popup_records.get(&parent_id) {
+            (parent_rec.abs_x, parent_rec.abs_y)
+        } else if let Some(ref p) = parent_surface {
+            Self::window_geometry_offset(p)
+        } else {
+            (0, 0)
+        };
+        let pane_size = self.pane_target_size(&pane_id);
+        let (rel, (abs_x, abs_y)) =
+            compute_clamped_popup_geometry(positioner, parent_abs, pane_size);
+
+        surface.with_pending_state(|state| {
+            state.geometry = rel;
+            state.positioner = positioner;
+        });
         let _ = surface.send_configure();
+
+        let (geo_offset_x, geo_offset_y) = Self::window_geometry_offset(surface.wl_surface());
+        let record = PopupRecord {
+            surface,
+            pane_id: pane_id.clone(),
+            parent_id,
+            rel_x: rel.loc.x,
+            rel_y: rel.loc.y,
+            abs_x,
+            abs_y,
+            width: rel.size.w.max(1),
+            height: rel.size.h.max(1),
+            geo_offset_x,
+            geo_offset_y,
+            buf_w: 0,
+            buf_h: 0,
+            grabbed: false,
+            mapped: false,
+            dismissed: false,
+        };
+        let (render_x, render_y) = record.render_origin();
+        self.popup_records.insert(surface_id, record);
+        if !self.popup_order.contains(&surface_id) {
+            self.popup_order.push(surface_id);
+        }
+
+        if !pane_id.is_empty() {
+            let _ = self.event_sender.send(WaylandEvent::PopupConfigured {
+                pane_id: pane_id.clone(),
+                surface_id,
+                x: render_x,
+                y: render_y,
+                width: rel.size.w.max(1) as u32,
+                height: rel.size.h.max(1) as u32,
+            });
+            debug!(
+                "[lotus-nest] popup {} positioned at ({}, {}) {}x{} (parent={}, pane='{}')",
+                surface_id, render_x, render_y, rel.size.w, rel.size.h, parent_id, pane_id
+            );
+        }
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
-    fn reposition_request(&mut self, _surface: PopupSurface, _positioner: PositionerState, _token: u32) {}
+    fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, _serial: Serial) {
+        let surface_id = unique_surface_id(surface.wl_surface());
+        if let Some(rec) = self.popup_records.get_mut(&surface_id) {
+            rec.grabbed = true;
+            debug!("[lotus-nest] popup {} acquired grab on pane '{}'", surface_id, rec.pane_id);
+        }
+    }
+
+    fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+        let surface_id = unique_surface_id(surface.wl_surface());
+        let Some((pane_id, parent_id)) = self
+            .popup_records
+            .get(&surface_id)
+            .map(|r| (r.pane_id.clone(), r.parent_id))
+        else {
+            surface.send_repositioned(token);
+            return;
+        };
+        let parent_abs = if let Some(parent_rec) = self.popup_records.get(&parent_id) {
+            (parent_rec.abs_x, parent_rec.abs_y)
+        } else if let Some(parent_surf) = self.known_surfaces.get(&parent_id) {
+            Self::window_geometry_offset(parent_surf)
+        } else {
+            (0, 0)
+        };
+        let pane_size = self.pane_target_size(&pane_id);
+        let (rel, (abs_x, abs_y)) =
+            compute_clamped_popup_geometry(positioner, parent_abs, pane_size);
+
+        surface.with_pending_state(|state| {
+            state.geometry = rel;
+            state.positioner = positioner;
+        });
+        surface.send_repositioned(token);
+
+        if let Some(rec) = self.popup_records.get_mut(&surface_id) {
+            rec.rel_x = rel.loc.x;
+            rec.rel_y = rel.loc.y;
+            rec.abs_x = abs_x;
+            rec.abs_y = abs_y;
+            rec.width = rel.size.w.max(1);
+            rec.height = rel.size.h.max(1);
+            let (rx, ry) = rec.render_origin();
+            let _ = self.event_sender.send(WaylandEvent::PopupConfigured {
+                pane_id,
+                surface_id,
+                x: rx,
+                y: ry,
+                width: rel.size.w.max(1) as u32,
+                height: rel.size.h.max(1) as u32,
+            });
+        }
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        let surface_id = unique_surface_id(surface.wl_surface());
+        self.cleanup_popup(surface_id);
+    }
 }
 delegate_xdg_shell!(LotusWaylandState);
 
@@ -1985,15 +2704,15 @@ impl PointerConstraintsHandler for LotusWaylandState {
         // may already hold the PointerHandle (same deadlock class as cursor_image).
         // Overlay never arms locks — only the game seat in host game mode.
         let focused = self.last_pointer_focus.as_ref() == Some(surface);
-        self.restore_pointer_lock = false;
-        if focused && self.host_game_mode && self.surface_is_primary(surface) {
-            with_pointer_constraint(surface, pointer, |constraint| {
-                if let Some(c) = constraint {
-                    c.activate();
-                }
-            });
-            self.emit_pointer_lock(true);
+        if !(focused && self.host_game_mode && self.surface_is_primary(surface)) {
+            return;
         }
+        with_pointer_constraint(surface, pointer, |constraint| {
+            if let Some(c) = constraint {
+                c.activate();
+            }
+        });
+        self.emit_pointer_lock(true);
     }
 
     fn cursor_position_hint(
@@ -2010,56 +2729,106 @@ delegate_presentation!(LotusWaylandState);
 
 impl LotusWaylandState {
     /// Bind an X11 window's wl_surface to the **primary/game** pane.
+    fn is_splash_or_override_redirect(window: &X11Surface) -> bool {
+        window.is_override_redirect()
+            || matches!(
+                window.window_type(),
+                Some(smithay::xwayland::xwm::WmWindowType::Splash)
+            )
+    }
+
     ///
     /// All X11 (Proton/Wine) windows belong on the game pane at the fixed nested
-    /// output size — never on Discord's dock. Steam helper 1×1 windows used to
-    /// "claim" primary, which then dumped the real game window onto the Discord
-    /// pane at the wrong size (transparent atrium + broken overlay).
+    /// output size — never on Discord's dock. Steam helper 1×1 windows and
+    /// override-redirect / splash windows must not claim the primary base surface.
     fn assign_x11_window_to_pane(&mut self, window: &X11Surface) -> (u32, u32) {
         // Always the virtual output (ATRIUM_GAME_*), not the lotus pane layout size.
         let w = self.target_size.0;
         let h = self.target_size.1;
         let title = window.title();
+        let is_transient = Self::is_splash_or_override_redirect(window);
 
         let Some(wl_surface) = window.wl_surface() else {
             return (w, h);
         };
 
-        let surface_id = wl_surface.id().protocol_id();
+        let surface_id = unique_surface_id(&wl_surface);
         self.known_surfaces.insert(surface_id, wl_surface.clone());
         self.x11_surfaces.insert(surface_id, window.clone());
+
+        if is_transient {
+            self.splash_or_override_surfaces.lock().insert(surface_id);
+        } else {
+            self.splash_or_override_surfaces.lock().remove(&surface_id);
+        }
 
         {
             let panes = self.pane_registrations.lock();
             let mut s2p = self.surface_to_pane.lock();
             if let Some(pane) = panes.iter().find(|p| p.is_primary) {
-                // Keep active_surface on the largest/most recent real window when possible.
-                let prev = pane.active_surface_id.load(Ordering::SeqCst);
-                let promote = prev == u32::MAX
-                    || !title.is_empty()
-                    || window.is_fullscreen();
-                if pane.surface_id.load(Ordering::SeqCst) == u32::MAX {
-                    pane.surface_id.store(surface_id, Ordering::SeqCst);
-                }
-                if promote {
-                    pane.active_surface_id.store(surface_id, Ordering::SeqCst);
+                if is_transient {
+                    if pane.surface_id.load(Ordering::SeqCst) == surface_id {
+                        pane.surface_id.store(u32::MAX, Ordering::SeqCst);
+                    }
+                    if pane.active_surface_id.load(Ordering::SeqCst) == surface_id {
+                        pane.active_surface_id.store(u32::MAX, Ordering::SeqCst);
+                    }
+                } else {
+                    // Keep active_surface on the largest/most recent real managed window.
+                    let prev = pane.active_surface_id.load(Ordering::SeqCst);
+                    let prev_was_transient = prev != u32::MAX
+                        && self.splash_or_override_surfaces.lock().contains(&prev);
+                    let promote = prev == u32::MAX
+                        || prev_was_transient
+                        || !title.is_empty()
+                        || window.is_fullscreen();
+                    if pane.surface_id.load(Ordering::SeqCst) == u32::MAX {
+                        pane.surface_id.store(surface_id, Ordering::SeqCst);
+                    }
+                    if promote {
+                        pane.active_surface_id.store(surface_id, Ordering::SeqCst);
+                    }
                 }
                 s2p.insert(surface_id, pane.pane_id.clone());
                 debug!(
-                    "[lotus-nest] assigned X11 surface {} ({:?}) → primary '{}' at output {}x{}",
-                    surface_id, title, pane.pane_id, w, h
+                    "[lotus-nest] assigned X11 surface {} ({:?}) → primary '{}' at output {}x{} (transient={})",
+                    surface_id, title, pane.pane_id, w, h, is_transient
                 );
             }
         }
 
-        if self.focused_surface.is_none() || window.is_fullscreen() {
-            self.set_focus_surface(Some(wl_surface));
+        if !is_transient {
+            let focused_is_transient = self.focused_surface.as_ref().is_some_and(|s| {
+                self.splash_or_override_surfaces
+                    .lock()
+                    .contains(&unique_surface_id(s))
+            });
+            if self.focused_surface.is_none() || window.is_fullscreen() || focused_is_transient {
+                self.set_focus_surface(Some(wl_surface));
+            }
         }
         (w, h)
     }
 
-    fn configure_x11_to_pane(&mut self, window: &X11Surface) {
+    fn configure_x11_to_pane(&mut self, window: &X11Surface, requested_size: Option<(u32, u32)>) {
         let (w, h) = self.assign_x11_window_to_pane(window);
+        if window.is_override_redirect() {
+            // Smithay rejects configure() on override-redirect windows; compositor centers it.
+            return;
+        }
+        if Self::is_splash_or_override_redirect(window) {
+            let geom = window.geometry();
+            let (req_w, req_h) = requested_size.unwrap_or((
+                if geom.size.w > 0 { geom.size.w as u32 } else { w / 2 },
+                if geom.size.h > 0 { geom.size.h as u32 } else { h / 2 },
+            ));
+            let (cx, cy, cw, ch) = super::centered_rect_in_output(w, h, req_w, req_h);
+            let _ = window.configure(Some(smithay::utils::Rectangle::new(
+                (cx, cy).into(),
+                (cw as i32, ch as i32).into(),
+            )));
+            return;
+        }
         let _ = window.configure(Some(smithay::utils::Rectangle::new(
             (0, 0).into(),
             (w as i32, h as i32).into(),
@@ -2082,9 +2851,9 @@ impl XWaylandShellHandler for LotusWaylandState {
     ) {
         debug!(
             "[lotus-nest] X11↔wl_surface associated (wl={})",
-            wl_surface.id().protocol_id()
+            unique_surface_id(&wl_surface)
         );
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, None);
     }
 }
 delegate_xwayland_shell!(LotusWaylandState);
@@ -2113,7 +2882,7 @@ impl XwmHandler for LotusWaylandState {
         );
         let _ = window.set_mapped(true);
         // wl_surface may not exist yet — surface_associated / map_window_notify retry.
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, None);
     }
 
     fn map_window_notify(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -2122,10 +2891,10 @@ impl XwmHandler for LotusWaylandState {
             window.title(),
             window
                 .wl_surface()
-                .map(|s| s.id().protocol_id())
+                .map(|s| unique_surface_id(&s))
                 .unwrap_or(0)
         );
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, None);
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -2133,12 +2902,12 @@ impl XwmHandler for LotusWaylandState {
             "[lotus-nest] X11 override-redirect mapped: {:?}",
             window.title()
         );
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, None);
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(wl_surface) = window.wl_surface() {
-            let surface_id = wl_surface.id().protocol_id();
+            let surface_id = unique_surface_id(&wl_surface);
             self.x11_surfaces.remove(&surface_id);
             let s2p = self.surface_to_pane.lock();
             if let Some(pane_id) = s2p.get(&surface_id) {
@@ -2160,11 +2929,11 @@ impl XwmHandler for LotusWaylandState {
         window: X11Surface,
         _x: Option<i32>,
         _y: Option<i32>,
-        _w: Option<u32>,
-        _h: Option<u32>,
+        w: Option<u32>,
+        h: Option<u32>,
         _reorder: Option<smithay::xwayland::xwm::Reorder>,
     ) {
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, w.zip(h));
     }
 
     fn configure_notify(
@@ -2178,22 +2947,22 @@ impl XwmHandler for LotusWaylandState {
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         debug!("[lotus-nest] X11 fullscreen_request: {:?}", window.title());
         let _ = window.set_fullscreen(true);
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, None);
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_fullscreen(false);
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, None);
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_maximized(true);
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, None);
     }
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let _ = window.set_maximized(false);
-        self.configure_x11_to_pane(&window);
+        self.configure_x11_to_pane(&window, None);
     }
 
     fn resize_request(
@@ -2205,4 +2974,171 @@ impl XwmHandler for LotusWaylandState {
     ) {}
 
     fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {}
+}
+
+/// Scale up a dock rect uniformly while preserving aspect ratio when the client's
+/// `min_size` exceeds `dock` on either axis so contain-fit fills 100% of the pane
+/// without side/top pillarboxes.
+pub fn aspect_matched_configure_size(dock: (u32, u32), min_size: (u32, u32)) -> (u32, u32) {
+    let dw = dock.0.max(1);
+    let dh = dock.1.max(1);
+    if min_size.0 <= dw && min_size.1 <= dh {
+        return (dw, dh);
+    }
+    let sx = if min_size.0 > dw {
+        min_size.0 as f64 / dw as f64
+    } else {
+        1.0
+    };
+    let sy = if min_size.1 > dh {
+        min_size.1 as f64 / dh as f64
+    } else {
+        1.0
+    };
+    let scale = sx.max(sy).min(4.0);
+    let cw = ((dw as f64 * scale).round() as u32).max(min_size.0).max(1);
+    let ch = ((dh as f64 * scale).round() as u32).max(min_size.1).max(1);
+    (cw, ch)
+}
+
+pub fn clamp_popup_rect_within_pane(
+    rel_x: i32,
+    rel_y: i32,
+    w: i32,
+    h: i32,
+    parent_abs: (i32, i32),
+    pane_size: (u32, u32),
+) -> (smithay::utils::Rectangle<i32, Logical>, (i32, i32)) {
+    let pw = pane_size.0.max(1) as i32;
+    let ph = pane_size.1.max(1) as i32;
+    let cw = w.max(1).min(pw);
+    let ch = h.max(1).min(ph);
+    let abs_x = (parent_abs.0 + rel_x).clamp(0, (pw - cw).max(0));
+    let abs_y = (parent_abs.1 + rel_y).clamp(0, (ph - ch).max(0));
+    let rect = smithay::utils::Rectangle::new(
+        (abs_x - parent_abs.0, abs_y - parent_abs.1).into(),
+        (cw, ch).into(),
+    );
+    (rect, (abs_x, abs_y))
+}
+
+fn compute_clamped_popup_geometry(
+    positioner: PositionerState,
+    parent_abs: (i32, i32),
+    pane_size: (u32, u32),
+) -> (smithay::utils::Rectangle<i32, Logical>, (i32, i32)) {
+    let pw = pane_size.0.max(1) as i32;
+    let ph = pane_size.1.max(1) as i32;
+    let target = smithay::utils::Rectangle::new(
+        (-parent_abs.0, -parent_abs.1).into(),
+        (pw, ph).into(),
+    );
+    let mut rel = positioner.get_unconstrained_geometry(target);
+    let (clamped, abs) = clamp_popup_rect_within_pane(
+        rel.loc.x,
+        rel.loc.y,
+        rel.size.w,
+        rel.size.h,
+        parent_abs,
+        pane_size,
+    );
+    rel.loc = clamped.loc;
+    rel.size = clamped.size;
+    (rel, abs)
+}
+
+fn clamp_interior_pointer_pos(
+    last: Option<Point<f64, Logical>>,
+    w: f64,
+    h: f64,
+) -> Point<f64, Logical> {
+    let w = w.max(1.0);
+    let h = h.max(1.0);
+    let center = Point::from((w * 0.5, h * 0.5));
+    let Some(pos) = last else {
+        return center;
+    };
+    if !pos.x.is_finite() || !pos.y.is_finite() {
+        return center;
+    }
+    if w <= 2.0 || h <= 2.0 {
+        return center;
+    }
+    Point::from((pos.x.clamp(1.0, w - 2.0), pos.y.clamp(1.0, h - 2.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_interior_pointer_pos_handles_center_and_borders() {
+        assert_eq!(
+            clamp_interior_pointer_pos(None, 1920.0, 1080.0),
+            Point::from((960.0, 540.0))
+        );
+        assert_eq!(
+            clamp_interior_pointer_pos(Some(Point::from((0.0, 0.0))), 1920.0, 1080.0),
+            Point::from((1.0, 1.0))
+        );
+        assert_eq!(
+            clamp_interior_pointer_pos(Some(Point::from((2500.0, 1200.0))), 1920.0, 1080.0),
+            Point::from((1918.0, 1078.0))
+        );
+        assert_eq!(
+            clamp_interior_pointer_pos(Some(Point::from((f64::NAN, 10.0))), 1280.0, 720.0),
+            Point::from((640.0, 360.0))
+        );
+    }
+
+    #[test]
+    fn clamp_popup_rect_within_pane_keeps_menus_visible() {
+        // In-bounds top-level popup
+        let (rel, abs) = clamp_popup_rect_within_pane(100, 120, 200, 160, (0, 0), (800, 600));
+        assert_eq!(abs, (100, 120));
+        assert_eq!((rel.loc.x, rel.loc.y, rel.size.w, rel.size.h), (100, 120, 200, 160));
+
+        // Right & bottom overflow clamped into pane
+        let (rel, abs) = clamp_popup_rect_within_pane(700, 520, 200, 160, (0, 0), (800, 600));
+        assert_eq!(abs, (600, 440));
+        assert_eq!((rel.loc.x, rel.loc.y), (600, 440));
+
+        // Negative position clamped to (0, 0)
+        let (rel, abs) = clamp_popup_rect_within_pane(-30, -20, 150, 80, (10, 10), (800, 600));
+        assert_eq!(abs, (0, 0));
+        assert_eq!((rel.loc.x, rel.loc.y), (-10, -10));
+
+        // Nested submenu accumulates parent offset and still respects pane bounds
+        let (rel, abs) = clamp_popup_rect_within_pane(180, 40, 220, 200, (500, 300), (800, 600));
+        assert_eq!(abs, (580, 340));
+        assert_eq!((rel.loc.x, rel.loc.y), (80, 40));
+
+        // Oversized popup clamped to pane size
+        let (rel, abs) = clamp_popup_rect_within_pane(50, 50, 1200, 900, (0, 0), (800, 600));
+        assert_eq!(abs, (0, 0));
+        assert_eq!((rel.size.w, rel.size.h), (800, 600));
+    }
+
+    #[test]
+    fn aspect_matched_configure_size_eliminates_pillarbox_and_preserves_native_fit() {
+        // 1080p overlay dock constrained by Electron 940x500 min size
+        let c1080 = aspect_matched_configure_size((1878, 469), (940, 500));
+        assert_eq!(c1080, (2002, 500));
+        let dock_ar = 1878.0 / 469.0;
+        let cfg_ar = c1080.0 as f64 / c1080.1 as f64;
+        assert!((dock_ar - cfg_ar).abs() < 0.005);
+
+        // 900p and 720p overlay docks
+        assert_eq!(aspect_matched_configure_size((1564, 402), (940, 500)), (1945, 500));
+        assert_eq!(aspect_matched_configure_size((1248, 320), (940, 500)), (1950, 500));
+
+        // Narrow drawer constrained by min_width 940
+        assert_eq!(aspect_matched_configure_size((600, 800), (940, 500)), (940, 1253));
+
+        // 1440p overlay dock already exceeds min size -> unchanged
+        assert_eq!(aspect_matched_configure_size((2504, 648), (940, 500)), (2504, 648));
+
+        // Terminal / unconstrained client -> unchanged
+        assert_eq!(aspect_matched_configure_size((1878, 469), (0, 0)), (1878, 469));
+    }
 }

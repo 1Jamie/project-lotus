@@ -74,6 +74,9 @@ struct DrmVblankState {
     fd: libc::c_int,
     pipe: u32,
     monotonic: bool,
+    last_seq: u32,
+    last_ust_ns: u64,
+    measured_period_ns: u64,
 }
 
 static DRM_STATE: Mutex<Option<DrmVblankState>> = Mutex::new(None);
@@ -116,9 +119,27 @@ struct DrmGetCap {
     value: u64,
 }
 
-fn open_drm_card() -> Option<(libc::c_int, bool)> {
+fn query_vblank_pipe(fd: libc::c_int, pipe: u32) -> Option<DrmWaitVblankReply> {
+    let mut vbl = DrmWaitVblank {
+        request: DrmWaitVblankRequest {
+            typ: DRM_VBLANK_RELATIVE | (pipe << 1),
+            sequence: 0, // query current / last
+            signal: 0,
+        },
+    };
+    let rc = unsafe { libc::ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &mut vbl) };
+    if rc != 0 {
+        return None;
+    }
+    Some(unsafe { vbl.reply })
+}
+
+fn open_drm_card() -> Option<(libc::c_int, u32, bool)> {
     let dir = std::fs::read_dir("/dev/dri").ok()?;
-    for entry in dir.flatten() {
+    let mut entries: Vec<_> = dir.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    let mut fallback: Option<(libc::c_int, bool)> = None;
+    for entry in entries {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.starts_with("card") || name.contains('-') {
@@ -141,9 +162,27 @@ fn open_drm_card() -> Option<(libc::c_int, bool)> {
             value: 0,
         };
         let mono = unsafe { libc::ioctl(fd, DRM_IOCTL_GET_CAP, &mut cap) } == 0 && cap.value != 0;
-        return Some((fd, mono));
+        // Probe CRTC pipes 0..4 so docked external displays on pipe 1+ lock cleanly.
+        for pipe in 0..4u32 {
+            if let Some(reply) = query_vblank_pipe(fd, pipe) {
+                let t_ns = (reply.tval_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add((reply.tval_usec as u64).saturating_mul(1_000));
+                if t_ns >= 1_000_000 {
+                    if let Some((fb_fd, _)) = fallback {
+                        unsafe { libc::close(fb_fd) };
+                    }
+                    return Some((fd, pipe, mono));
+                }
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some((fd, mono));
+        } else {
+            unsafe { libc::close(fd) };
+        }
     }
-    None
+    fallback.map(|(fd, mono)| (fd, 0, mono))
 }
 
 fn ensure_drm() -> bool {
@@ -151,22 +190,27 @@ fn ensure_drm() -> bool {
     if guard.is_some() {
         return true;
     }
-    let Some((fd, mono)) = open_drm_card() else {
+    let Some((fd, pipe, mono)) = open_drm_card() else {
         return false;
     };
     *guard = Some(DrmVblankState {
         fd,
-        pipe: 0,
+        pipe,
         monotonic: mono,
+        last_seq: 0,
+        last_ust_ns: 0,
+        measured_period_ns: 0,
     });
     log::info!(
-        "[lotus-pacing] DRM vblank feedback armed (timestamp_monotonic={mono})"
+        "[lotus-pacing] DRM vblank feedback armed (pipe={pipe} timestamp_monotonic={mono})"
     );
     true
 }
 
 /// Sample last CRTC vblank UST into the presentation atomics.
 /// Call after host eglSwapBuffers under gamescope Fixed soft-FIFO.
+/// Measures true hardware period from consecutive `(sequence, UST)` replies so
+/// 59.94/60.00/75/120/144Hz crystal skew does not leave a steady-state PLL lag.
 /// Returns `true` when a usable monotonic UST was published.
 pub fn sample_drm_vblank_feedback(refresh_ns_hint: u64) -> bool {
     if !ensure_drm() {
@@ -176,18 +220,9 @@ pub fn sample_drm_vblank_feedback(refresh_ns_hint: u64) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    let mut vbl = DrmWaitVblank {
-        request: DrmWaitVblankRequest {
-            typ: DRM_VBLANK_RELATIVE | (state.pipe << 1),
-            sequence: 0, // query current / last
-            signal: 0,
-        },
-    };
-    let rc = unsafe { libc::ioctl(state.fd, DRM_IOCTL_WAIT_VBLANK, &mut vbl) };
-    if rc != 0 {
+    let Some(reply) = query_vblank_pipe(state.fd, state.pipe) else {
         return false;
-    }
-    let reply = unsafe { vbl.reply };
+    };
     if !state.monotonic {
         // Fall back: skip PLL rather than mix CLOCK_REALTIME into MONOTONIC deadlines.
         return false;
@@ -198,6 +233,29 @@ pub fn sample_drm_vblank_feedback(refresh_ns_hint: u64) -> bool {
     if t_ns < 1_000_000 {
         return false;
     }
-    note_presented(t_ns, refresh_ns_hint);
+
+    let d_seq = reply.sequence.wrapping_sub(state.last_seq);
+    if state.last_ust_ns > 0 && d_seq > 0 && d_seq <= 16 && t_ns > state.last_ust_ns {
+        let sample_ns = (t_ns - state.last_ust_ns) / (d_seq as u64);
+        let hint_ok = refresh_ns_hint == 0
+            || (sample_ns >= refresh_ns_hint.saturating_mul(9) / 10
+                && sample_ns <= refresh_ns_hint.saturating_mul(11) / 10);
+        if (2_000_000..=50_000_000).contains(&sample_ns) && hint_ok {
+            if state.measured_period_ns == 0 {
+                state.measured_period_ns = sample_ns;
+            } else {
+                state.measured_period_ns = (state.measured_period_ns * 15 + sample_ns) / 16;
+            }
+        }
+    }
+    state.last_seq = reply.sequence;
+    state.last_ust_ns = t_ns;
+
+    let effective_refresh = if state.measured_period_ns > 0 {
+        state.measured_period_ns
+    } else {
+        refresh_ns_hint
+    };
+    note_presented(t_ns, effective_refresh);
     true
 }

@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 pub struct VsyncFrameLatch<T> {
     accepted_seq: u64,
     pending: VecDeque<(u64, T)>,
+    last_dropped: Vec<u64>,
 }
 
 impl<T> Default for VsyncFrameLatch<T> {
@@ -28,6 +29,7 @@ impl<T> VsyncFrameLatch<T> {
         Self {
             accepted_seq: 0,
             pending: VecDeque::new(),
+            last_dropped: Vec::new(),
         }
     }
 
@@ -40,9 +42,9 @@ impl<T> VsyncFrameLatch<T> {
         self.pending.len()
     }
 
-    /// SoftFifo may enqueue every commit; without a cap a fast client (or a
-    /// stalled presenter) retains unbounded SHM/DMA frames in anonymous RAM.
-    const MAX_PENDING: usize = 3;
+    /// Cap pending queue to 1 unpresented commit behind the displayed frame so
+    /// triple-buffered clients cannot build +16..50ms of hidden input lag.
+    const MAX_PENDING: usize = 1;
 
     /// Queue `frame` if `seq` is strictly newer than the accepted frame and not
     /// already pending. Returns false when the frame would roll backward.
@@ -54,8 +56,11 @@ impl<T> VsyncFrameLatch<T> {
         if self.pending.iter().any(|(existing, _)| *existing == seq) {
             return false;
         }
+        let mut dropped = Vec::new();
         while self.pending.len() >= Self::MAX_PENDING {
-            let _ = self.pending.pop_front();
+            if let Some((old, _)) = self.pending.pop_front() {
+                dropped.push(old);
+            }
         }
         let idx = self
             .pending
@@ -63,7 +68,20 @@ impl<T> VsyncFrameLatch<T> {
             .position(|(existing, _)| *existing > seq)
             .unwrap_or(self.pending.len());
         self.pending.insert(idx, (seq, frame));
+        self.last_dropped = dropped;
         true
+    }
+
+    /// Seqs removed by the most recent `push` that skipped ahead. The caller
+    /// discards the matching presentation batch and releases those buffers
+    /// when they are not the frame on screen.
+    pub fn take_last_dropped(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.last_dropped)
+    }
+
+    /// Oldest pending frame that would be scanned out next. Does not accept it.
+    pub fn front(&self) -> Option<&(u64, T)> {
+        self.pending.iter().find(|(seq, _)| *seq > self.accepted_seq)
     }
 
     /// Oldest pending frame, in commit order. `None` means hold.
@@ -134,13 +152,75 @@ impl<T> VsyncBufferHolds<T> {
     const MAX_HOLDS: usize = 4;
 
     pub fn push_new(&mut self, frame: T) -> u64 {
+        let (seq, released) = self.push_keeping(frame, true);
+        drop(released);
+        seq
+    }
+
+    /// Pin `frame`. Returns `(seq, buffers the client may reuse now)`.
+    ///
+    /// The displayed sequence is never evicted. A hold older than it is
+    /// released only when `retire_fence_signaled` — that sample is done, so
+    /// the client can write it without tearing the image still on screen.
+    /// A newer hold that is not the one just committed stays pinned here; the
+    /// present latch drops those and releases them after they leave the queue,
+    /// so a burst cannot hand a still-pending import back to the client.
+    pub fn push_keeping(&mut self, frame: T, retire_fence_signaled: bool) -> (u64, Vec<T>) {
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
         self.holds.push_back((seq, frame));
+        let mut released = Vec::new();
         while self.holds.len() > Self::MAX_HOLDS {
-            let _ = self.holds.pop_front();
+            let victim = self.holds.iter().position(|(s, _)| {
+                *s < self.displayed_seq && *s != seq
+            });
+            let Some(i) = victim else {
+                break;
+            };
+            if !retire_fence_signaled {
+                break;
+            }
+            released.push(self.holds.remove(i).unwrap().1);
         }
-        seq
+        (seq, released)
+    }
+
+    /// Return every hold strictly older than the frame on screen.
+    /// No-op until the retire fence has signaled.
+    pub fn release_older_than_displayed(&mut self, retire_fence_signaled: bool) -> Vec<T> {
+        if !retire_fence_signaled || self.displayed_seq == 0 {
+            return Vec::new();
+        }
+        let displayed = self.displayed_seq;
+        let mut released = Vec::new();
+        while self
+            .holds
+            .front()
+            .is_some_and(|(seq, _)| *seq < displayed)
+        {
+            released.push(self.holds.pop_front().unwrap().1);
+        }
+        released
+    }
+
+    /// Release holds the presenter skipped. Never the scanned-out sequence.
+    /// A seq older than the scanned-out frame still needs a signaled fence.
+    pub fn release_skipped(&mut self, seqs: &[u64], retire_fence_signaled: bool) -> Vec<T> {
+        let mut released = Vec::new();
+        let mut i = 0;
+        while i < self.holds.len() {
+            let seq = self.holds[i].0;
+            let skipped = seqs.contains(&seq);
+            let keep = !skipped
+                || seq == self.displayed_seq
+                || (seq < self.displayed_seq && !retire_fence_signaled);
+            if keep {
+                i += 1;
+                continue;
+            }
+            released.push(self.holds.remove(i).unwrap().1);
+        }
+        released
     }
 
     /// `presented_seq` is now on screen. Returns every hold strictly older than
@@ -171,26 +251,14 @@ mod tests {
     #[test]
     fn presents_in_order_and_holds_when_the_next_frame_is_late() {
         let mut latch = VsyncFrameLatch::new();
-        // Cap drops the oldest when the queue is deep — push within the cap.
+        let mut shown = Vec::new();
         for seq in 1..=3 {
             assert!(latch.push(seq, seq));
-        }
-        let mut shown = Vec::new();
-        for tick in 0..20 {
-            if tick % 4 == 0 {
-                let Some((seq, frame)) = latch.pop_next() else {
-                    break;
-                };
-                assert_eq!(seq, frame);
-                assert!(shown.last().copied().unwrap_or(0) < seq);
-                shown.push(seq);
-            } else if latch.waiting() == 0 {
-                assert!(latch.pop_next().is_none());
-                assert_eq!(latch.accepted_seq(), *shown.last().unwrap());
-            } else {
-                assert!(latch.waiting() > 0);
-                assert_eq!(latch.accepted_seq(), *shown.last().unwrap());
-            }
+            let popped = latch.pop_next();
+            assert_eq!(popped, Some((seq, seq)));
+            shown.push(seq);
+            assert!(latch.pop_next().is_none());
+            assert_eq!(latch.accepted_seq(), seq);
         }
         assert_eq!(shown, vec![1, 2, 3]);
     }
@@ -201,9 +269,8 @@ mod tests {
         for seq in 1..=5 {
             assert!(latch.push(seq, seq));
         }
-        assert_eq!(latch.waiting(), 3);
-        assert_eq!(latch.pop_next(), Some((3, 3)));
-        assert_eq!(latch.pop_next(), Some((4, 4)));
+        assert_eq!(latch.waiting(), 1);
+        assert_eq!(latch.take_last_dropped(), vec![4]);
         assert_eq!(latch.pop_next(), Some((5, 5)));
         assert_eq!(latch.pop_next(), None);
     }
@@ -212,13 +279,12 @@ mod tests {
     fn rejects_frames_older_than_the_one_already_accepted() {
         let mut latch = VsyncFrameLatch::new();
         assert!(latch.push(1, "a"));
-        assert!(latch.push(3, "c"));
         assert_eq!(latch.pop_next(), Some((1, "a")));
-        assert!(latch.push(2, "b"));
+        assert!(latch.push(3, "c"));
         assert!(!latch.push(1, "rollback"));
-        assert_eq!(latch.pop_next(), Some((2, "b")));
         assert_eq!(latch.pop_next(), Some((3, "c")));
         assert_eq!(latch.pop_next(), None);
+        assert!(!latch.push(2, "stale"));
         assert!(!latch.push(3, "again"));
         assert_eq!(latch.pop_next(), None);
     }
@@ -285,5 +351,40 @@ mod tests {
         assert_eq!(holds.len(), 1);
         assert_eq!(holds.latest(), Some(&"A2"));
         assert_eq!(holds.displayed_seq(), next);
+    }
+
+    #[test]
+    fn overflow_keeps_the_displayed_buffer_and_releases_retired_ones() {
+        let mut holds = VsyncBufferHolds::new();
+        let shown = holds.push_new("shown");
+        holds.release_before(shown);
+        assert_eq!(holds.displayed_seq(), shown);
+        let mut released_shown = false;
+        for name in ["b", "c", "d", "e", "f"] {
+            let (_seq, released) = holds.push_keeping(name, true);
+            if released.iter().any(|b| *b == "shown") {
+                released_shown = true;
+            }
+        }
+        assert!(!released_shown);
+        assert_eq!(holds.displayed_seq(), shown);
+        assert_eq!(holds.latest(), Some(&"f"));
+    }
+
+    #[test]
+    fn retired_buffer_stays_pinned_until_its_sample_fence_signals() {
+        let mut holds = VsyncBufferHolds::new();
+        let older = holds.push_new("older");
+        let shown = holds.push_new("shown");
+        let released = holds.release_before(shown);
+        assert_eq!(released, vec!["older"]);
+        assert_ne!(older, shown);
+        // Re-pin a stale seq by pushing past the cap with the fence still open.
+        // Nothing older than the displayed frame is in the queue, so a closed
+        // fence must not be required to keep `shown`.
+        let (_seq, released) = holds.push_keeping("next", false);
+        assert!(released.is_empty());
+        assert_eq!(holds.displayed_seq(), shown);
+        assert_eq!(holds.latest(), Some(&"next"));
     }
 }

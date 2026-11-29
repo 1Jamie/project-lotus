@@ -40,6 +40,48 @@ pub const EGL_HEIGHT: i32 = 0x3056;
 pub const EGL_NONE: i32 = 0x3038;
 pub const EGL_NO_CONTEXT: *mut c_void = std::ptr::null_mut();
 
+/// Snapshot of the dma-buf's current write fences. `DMA_BUF_SYNC_READ` so we
+/// only wait on in-flight writer fences before sampling (not prior read fences).
+const DMA_BUF_SYNC_READ: u32 = 1;
+/// `_IOWR('b', 2, struct dma_buf_export_sync_file)` — 8-byte { flags, fd }.
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::c_ulong = 0xC008_6202;
+
+#[repr(C)]
+struct DmaBufExportSyncFile {
+    flags: u32,
+    fd: i32,
+}
+
+/// Export the dma-buf's current fences as a sync_file, if the write is still
+/// in flight.
+///
+/// `None` means the caller can publish the frame now: the fence has already
+/// signaled, or this driver has no implicit fence to export. `Some` is a
+/// non-blocking fd the event loop waits on. Never polls with a timeout.
+pub fn export_acquire_fence(dmabuf: &Dmabuf) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let handle = dmabuf.handles().next()?;
+    let mut exp = DmaBufExportSyncFile {
+        flags: DMA_BUF_SYNC_READ,
+        fd: -1,
+    };
+    let rc = unsafe { libc::ioctl(handle.as_raw_fd(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &mut exp) };
+    if rc < 0 || exp.fd < 0 {
+        return None;
+    }
+    let mut pfd = libc::pollfd {
+        fd: exp.fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        unsafe { libc::close(exp.fd) };
+        return None;
+    }
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(exp.fd) })
+}
+
 type EglCreateImageKHR = unsafe extern "C" fn(
     dpy: *mut c_void,
     ctx: *mut c_void,
@@ -200,16 +242,20 @@ impl EglDmaBufImporter {
         &mut self,
         gl: &glow::Context,
         desc: &DmabufFrameDescriptor,
-    ) -> Result<ImportedTexture, &'static str> {
+    ) -> Result<ImportedTexture, String> {
         if !self.ensure_display() {
-            return Err("EGLDisplay is NULL (no active GL/EGL context)");
+            return Err("EGLDisplay is NULL (no active GL/EGL context)".to_string());
         }
-        let create_image = self.p_create_image.ok_or("eglCreateImageKHR missing")?;
-        let target_texture = self.p_target_texture.ok_or("glEGLImageTargetTexture2DOES missing")?;
+        let create_image = self
+            .p_create_image
+            .ok_or_else(|| "eglCreateImageKHR missing".to_string())?;
+        let target_texture = self
+            .p_target_texture
+            .ok_or_else(|| "glEGLImageTargetTexture2DOES missing".to_string())?;
 
         let num_planes = desc.dmabuf.num_planes();
         if num_planes == 0 {
-            return Err("Dmabuf has 0 planes");
+            return Err("Dmabuf has 0 planes".to_string());
         }
 
         let mut attribs = Vec::with_capacity(32);
@@ -261,15 +307,19 @@ impl EglDmaBufImporter {
         };
 
         if image.is_null() {
-            return Err("eglCreateImageKHR returned EGL_NO_IMAGE_KHR");
+            return Err("eglCreateImageKHR returned EGL_NO_IMAGE_KHR".to_string());
         }
 
         // Host compose is desktop GL (#version 330) — Mesa rejects
         // GL_OES_EGL_image_external there, so prefer TEXTURE_2D + sampler2D.
         // Fall back to EXTERNAL_OES only if TEXTURE_2D target fails.
         let texture = unsafe {
-            let tex = gl.create_texture().map_err(|_| "Failed to create OpenGL texture")?;
+            let tex = gl
+                .create_texture()
+                .map_err(|_| "Failed to create OpenGL texture".to_string())?;
 
+            // Drain any pre-existing GL errors so they are not misattributed to TEXTURE_2D import.
+            while gl.get_error() != glow::NO_ERROR {}
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             target_texture(glow::TEXTURE_2D, image);
             let err_2d = gl.get_error();
@@ -290,7 +340,8 @@ impl EglDmaBufImporter {
                 });
             }
 
-            // Retry as EXTERNAL_OES (needs COMP_FS_OES to sample).
+            // Unbind TEXTURE_2D and drain errors before trying EXTERNAL_OES.
+            gl.bind_texture(glow::TEXTURE_2D, None);
             while gl.get_error() != glow::NO_ERROR {}
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(tex));
             target_texture(GL_TEXTURE_EXTERNAL_OES, image);
@@ -301,7 +352,11 @@ impl EglDmaBufImporter {
                 if let Some(destroy) = self.p_destroy_image {
                     destroy(self.egl_display, image);
                 }
-                return Err("glEGLImageTargetTexture2DOES failed for TEXTURE_2D and EXTERNAL_OES");
+                while gl.get_error() != glow::NO_ERROR {}
+                return Err(format!(
+                    "glEGLImageTargetTexture2DOES failed (2d=0x{:x}, oes=0x{:x}, {}x{}, fourcc=0x{:08x}, mod=0x{:x})",
+                    err_2d, err_oes, desc.width, desc.height, desc.fourcc, desc.modifier
+                ));
             }
             gl.tex_parameter_i32(
                 GL_TEXTURE_EXTERNAL_OES,
@@ -324,6 +379,7 @@ impl EglDmaBufImporter {
                 glow::CLAMP_TO_EDGE as i32,
             );
             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, None);
+            while gl.get_error() != glow::NO_ERROR {}
             tex
         };
 

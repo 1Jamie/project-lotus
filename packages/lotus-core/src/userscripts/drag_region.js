@@ -1,5 +1,7 @@
 (function() {
     let updateTimeout = null;
+    let lastKey = null;
+
     function updateDragRegions() {
         if (updateTimeout) clearTimeout(updateTimeout);
         updateTimeout = setTimeout(() => {
@@ -18,23 +20,31 @@
 
                 if (region === 'drag' || isDragAttr) {
                     const rect = el.getBoundingClientRect();
-                    const dpr = window.devicePixelRatio || 1;
                     dragRects.push({ x: rect.x * dpr, y: rect.y * dpr, width: rect.width * dpr, height: rect.height * dpr });
                 } else if (region === 'no-drag' || isNoDragAttr) {
                     const rect = el.getBoundingClientRect();
-                    const dpr = window.devicePixelRatio || 1;
                     noDragRects.push({ x: rect.x * dpr, y: rect.y * dpr, width: rect.width * dpr, height: rect.height * dpr });
                 }
             });
             
             if (window.lotus && window.lotus.send) {
+                const key = JSON.stringify({ d: dragRects, n: noDragRects });
+                if (key === lastKey) return;
                 window.lotus.send('lotus:set-drag-regions', { 
                     paneId: window.lotus.paneId, 
                     drag: dragRects, 
                     noDrag: noDragRects 
                 });
+                lastKey = key;
             }
         }, 32); // Slightly higher debounce for full-tree scan
+    }
+
+    function hasElementNode(nodes) {
+        for (let i = 0; i < nodes.length; i++) {
+            if (nodes[i].nodeType === 1) return true;
+        }
+        return false;
     }
 
     function initObservers() {
@@ -44,11 +54,12 @@
             let shouldUpdate = false;
             for (const mutation of mutations) {
                 if (mutation.type === 'childList') {
+                    if (hasElementNode(mutation.addedNodes) || hasElementNode(mutation.removedNodes)) {
+                        shouldUpdate = true;
+                        break;
+                    }
+                } else if (mutation.type === 'attributes') {
                     shouldUpdate = true;
-                    break;
-                }
-                if (mutation.type === 'attributes') {
-                    shouldUpdate = true; // Any attribute change might affect style/drag
                     break;
                 }
             }
@@ -58,7 +69,8 @@
         observer.observe(document.body, { 
             childList: true, 
             subtree: true, 
-            attributes: true
+            attributes: true,
+            attributeFilter: ['style', 'class', 'data-lotus-drag']
         });
 
         const resizeObserver = new ResizeObserver(updateDragRegions);

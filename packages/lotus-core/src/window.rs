@@ -318,13 +318,200 @@ void main() {{
     )
 }
 
+/// Atrium SGSR (A-SGSR): lighter perceptual upscaler.
+///
+/// Stock SGSR1 stays untouched. A-SGSR builds a luma edge frame, reconstructs
+/// along the tangent with squared-alignment 3x3 weights + a symmetric tangent
+/// bilinear line, applies tangent-preserving edge bite, optional perceptual
+/// noise on flats, clamps to the 3x3 box, then IGN-dithers. Variance gate
+/// falls back to hardware bilinear when noise is off. Taps use `texture()` +
+/// `u_texel_size` (OES-safe; no `textureOffset`).
+#[cfg(target_os = "linux")]
+pub fn a_sgsr_fragment_source(external: bool) -> String {
+    let extensions = if external {
+        "#extension GL_OES_EGL_image_external_essl3 : enable\n\
+         #extension GL_OES_EGL_image_external : require\n"
+    } else {
+        ""
+    };
+    let sampler = if external {
+        "samplerExternalOES"
+    } else {
+        "sampler2D"
+    };
+    format!(
+        r#"#version 330 core
+{extensions}in vec2 v_pos;
+in vec2 v_uv;
+out vec4 f_color;
+
+uniform {sampler} u_texture;
+uniform vec2 u_size;
+uniform float u_radius;
+uniform int u_flip_y;
+uniform vec2 u_texel_size;
+uniform vec2 u_src_size;
+uniform float u_variance_floor;
+uniform float u_variance_ceil;
+uniform float u_diag_weight;
+uniform float u_dither_amp;
+uniform float u_tangent_shift;
+uniform float u_edge_sharpness;
+uniform int u_perceptual_noise_enable;
+uniform float u_perceptual_noise_amp;
+uniform int u_frame_idx;
+
+float sdRoundedBox(vec2 p, vec2 b, float r) {{
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}}
+
+float ign(vec2 pixelPos) {{
+    vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+    return fract(magic.z * fract(dot(pixelPos, magic.xy)));
+}}
+
+float asgsrLuma(vec3 c) {{
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}}
+
+// Squared tangent alignment × sub-pixel phase proximity.
+float asgsrTapWeight(vec2 offsetDir, vec2 tangent, vec2 phaseOffset) {{
+    vec2 d = normalize(offsetDir);
+    float align = pow(abs(dot(d, tangent)), 2.0);
+    float prox = max(0.0, 1.0 - length(phaseOffset - offsetDir * 0.5));
+    return align * prox;
+}}
+
+vec4 sampleAsgsr(vec2 uv) {{
+    vec4 bilinear = texture(u_texture, uv);
+    vec2 dx = vec2(u_texel_size.x, 0.0);
+    vec2 dy = vec2(0.0, u_texel_size.y);
+
+    vec3 cC = bilinear.rgb;
+    vec3 cN = texture(u_texture, uv - dy).rgb;
+    vec3 cS = texture(u_texture, uv + dy).rgb;
+    vec3 cE = texture(u_texture, uv + dx).rgb;
+    vec3 cW = texture(u_texture, uv - dx).rgb;
+    vec3 cNW = texture(u_texture, uv - dx - dy).rgb;
+    vec3 cNE = texture(u_texture, uv + dx - dy).rgb;
+    vec3 cSW = texture(u_texture, uv - dx + dy).rgb;
+    vec3 cSE = texture(u_texture, uv + dx + dy).rgb;
+
+    float lC = asgsrLuma(cC);
+    float lN = asgsrLuma(cN);
+    float lS = asgsrLuma(cS);
+    float lE = asgsrLuma(cE);
+    float lW = asgsrLuma(cW);
+    float minLuma = min(lC, min(min(lN, lS), min(lE, lW)));
+    float maxLuma = max(lC, max(max(lN, lS), max(lE, lW)));
+    float lumaRange = maxLuma - minLuma;
+    float varianceGate = smoothstep(u_variance_floor, u_variance_ceil, lumaRange);
+
+    // Perceptual luma edge frame (N=+Y / E=+X matches sample offsets above).
+    vec2 grad = vec2(lE - lW, lN - lS);
+    float gradLen = length(grad) + 1e-5;
+    vec2 normal = grad / gradLen;
+    vec2 tangent = vec2(-normal.y, normal.x);
+
+    vec2 phase = fract(uv * u_src_size);
+    vec2 phaseOffset = phase - 0.5;
+
+    // Symmetric hardware-filtered bilinear taps along the edge tangent.
+    vec2 tStep = tangent * (u_tangent_shift * u_texel_size);
+    vec3 tangentLine = 0.5 * (
+        texture(u_texture, uv + tStep).rgb +
+        texture(u_texture, uv - tStep).rgb
+    );
+
+    // Tangent-aligned 3x3 reconstruction (8 neighbors; exclude center).
+    vec2 dirN  = vec2( 0.0,  1.0);
+    vec2 dirS  = vec2( 0.0, -1.0);
+    vec2 dirE  = vec2( 1.0,  0.0);
+    vec2 dirW  = vec2(-1.0,  0.0);
+    vec2 dirNW = vec2(-1.0,  1.0);
+    vec2 dirNE = vec2( 1.0,  1.0);
+    vec2 dirSW = vec2(-1.0, -1.0);
+    vec2 dirSE = vec2( 1.0, -1.0);
+
+    float wN  = asgsrTapWeight(dirN,  tangent, phaseOffset);
+    float wS  = asgsrTapWeight(dirS,  tangent, phaseOffset);
+    float wE  = asgsrTapWeight(dirE,  tangent, phaseOffset);
+    float wW  = asgsrTapWeight(dirW,  tangent, phaseOffset);
+    float wNW = asgsrTapWeight(dirNW, tangent, phaseOffset);
+    float wNE = asgsrTapWeight(dirNE, tangent, phaseOffset);
+    float wSW = asgsrTapWeight(dirSW, tangent, phaseOffset);
+    float wSE = asgsrTapWeight(dirSE, tangent, phaseOffset);
+
+    float wSum = wN + wS + wE + wW + wNW + wNE + wSW + wSE + 1e-5;
+    vec3 directional = (
+        cN  * wN  + cS  * wS  + cE  * wE  + cW  * wW +
+        cNW * wNW + cNE * wNE + cSW * wSW + cSE * wSE
+    ) / wSum;
+
+    // u_diag_weight blends directional 3x3 → symmetric tangent line.
+    float lineMix = clamp(gradLen * u_diag_weight, 0.0, 1.0);
+    vec3 reconstructed = mix(directional, tangentLine, lineMix);
+
+    // Tangent-preserving edge bite (not center − reconstructed).
+    vec3 detail = tangentLine - reconstructed;
+    vec3 sharpened = reconstructed + detail * (u_edge_sharpness * varianceGate);
+
+    // ALU-only perceptual noise on flats (inverse varianceGate). Zero taps.
+    float materialNoise = 0.0;
+    if (u_perceptual_noise_enable != 0) {{
+        vec2 noiseUV = uv * u_src_size + fract(float(u_frame_idx) * 0.618034);
+        float hash = fract(sin(dot(noiseUV, vec2(12.9898, 78.233))) * 43758.5453);
+        materialNoise = (hash - 0.5) * u_perceptual_noise_amp;
+    }}
+    float flatness = 1.0 - varianceGate;
+    vec3 texturedBase = reconstructed + (materialNoise * flatness);
+    vec3 combinedSignal = mix(texturedBase, sharpened, varianceGate);
+
+    // 3x3 neighborhood clamp from already-fetched taps.
+    vec3 minColor = min(cC, min(min(cN, cS), min(cE, cW)));
+    minColor = min(minColor, min(min(cNW, cNE), min(cSW, cSE)));
+    vec3 maxColor = max(cC, max(max(cN, cS), max(cE, cW)));
+    maxColor = max(maxColor, max(max(cNW, cNE), max(cSW, cSE)));
+    vec3 finalRgb = clamp(combinedSignal, minColor, maxColor);
+
+    finalRgb += (ign(gl_FragCoord.xy) - 0.5) * (u_dither_amp * (1.0 / 255.0));
+
+    // Noise-on: keep flat grain. Noise-off: soft gradients fall back to bilinear.
+    vec3 outRgb = (u_perceptual_noise_enable != 0)
+        ? finalRgb
+        : mix(bilinear.rgb, finalRgb, varianceGate);
+    return vec4(outRgb, bilinear.a);
+}}
+
+void main() {{
+    vec2 p = v_pos * u_size * 0.5;
+    vec2 b = u_size * 0.5;
+    float distance = sdRoundedBox(p, b, u_radius);
+    float smoothing = fwidth(distance);
+    float alpha_mask = 1.0 - smoothstep(-smoothing, smoothing, distance);
+
+    vec2 uv = (u_flip_y != 0) ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv;
+    vec4 color = sampleAsgsr(uv);
+    f_color = vec4(color.rgb, color.a) * alpha_mask;
+}}
+"#
+        ,
+        extensions = extensions,
+        sampler = sampler
+    )
+}
+
 // Host upscaler config lives in host_upscale.rs (mutable + lazy shader ensure).
 #[cfg(target_os = "linux")]
 pub use crate::host_upscale::{
-    anime4k_upscale_enabled, fsr1_upscale_enabled, host_anime4k_mode, host_anime4k_plus_a,
-    host_anime4k_tier, host_sharpen_rcas, host_upscale, host_upscale_config, rcas_sharpness_stops,
-    set_host_upscale_config, sgsr_edge_sharpness, sgsr_edge_threshold, sgsr_upscale_enabled,
-    sgsr_use_edge_direction, HostUpscale, HostUpscaleConfig,
+    anime4k_upscale_enabled, asgsr_diag_weight, asgsr_dither_amp, asgsr_edge_sharpness,
+    asgsr_perceptual_noise, asgsr_perceptual_noise_amp, asgsr_tangent_shift,
+    asgsr_upscale_enabled, asgsr_variance_ceil, asgsr_variance_floor, fsr1_upscale_enabled,
+    host_anime4k_mode, host_anime4k_plus_a, host_anime4k_tier, host_sharpen_rcas, host_upscale,
+    host_upscale_config, rcas_sharpness_stops, set_host_upscale_config, sgsr_edge_sharpness,
+    sgsr_edge_threshold, sgsr_upscale_enabled, sgsr_use_edge_direction, HostUpscale,
+    HostUpscaleConfig,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -333,6 +520,7 @@ pub enum HostUpscale {
     #[default]
     Off,
     Sgsr,
+    Asgsr,
     Fsr1,
     Anime4k,
 }
@@ -621,6 +809,7 @@ pub struct PaneInstance {
     pub animating: bool,
     pub is_dirty: bool,
     pub needs_repaint: bool,
+    pub needs_repaint_since: Option<std::time::Instant>,
     pub is_visible: bool,
     /// When true, hit-testing skips this pane so clicks fall through (crosshair, etc.).
     /// In atrium game_mode input already bypasses the stack; this matters in overlay/edit.
@@ -664,6 +853,8 @@ pub struct PaneInstance {
     pub external_surface_slot: Option<Arc<parking_lot::Mutex<crate::wayland::ExternalSurfaceSlot>>>,
     #[cfg(target_os = "linux")]
     pub external_wayland_server: Option<Arc<parking_lot::Mutex<crate::wayland::LotusWaylandServer>>>,
+    #[cfg(target_os = "linux")]
+    pub external_wayland_input: Option<crate::wayland::input_pipe::WaylandInputHandle>,
     #[cfg(target_os = "linux")]
     pub external_child_pid: Option<u32>,
     #[cfg(target_os = "linux")]
@@ -781,6 +972,8 @@ pub struct WindowInstance {
     pub primary_pane_id: String,
     pub last_mouse_down_pane_id: Option<String>,
     pub active_touches: HashMap<u64, String>,
+    #[cfg(target_os = "linux")]
+    pub pressed_external_buttons: Vec<(String, u32)>,
     pub rendering_context: Rc<WindowRenderingContext>,
     pub gl: Arc<glow::Context>,
     pub window: Arc<Window>,
@@ -840,6 +1033,68 @@ pub struct WindowInstance {
     pub u_sgsr_oes_threshold_loc: Option<glow::UniformLocation>,
     #[cfg(target_os = "linux")]
     pub u_sgsr_oes_use_edge_loc: Option<glow::UniformLocation>,
+    /// A-SGSR 4-tap perceptual upscale (sampler2D).
+    #[cfg(target_os = "linux")]
+    pub asgsr_program: Option<glow::Program>,
+    /// A-SGSR (samplerExternalOES).
+    #[cfg(target_os = "linux")]
+    pub asgsr_program_oes: Option<glow::Program>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_size_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_radius_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_flip_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_texel_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_src_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_var_floor_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_var_ceil_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_diag_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_dither_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_tangent_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_edge_sharp_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_noise_enable_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_noise_amp_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_frame_idx_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_size_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_radius_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_flip_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_texel_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_src_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_var_floor_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_var_ceil_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_diag_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_dither_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_tangent_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_edge_sharp_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_noise_enable_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_noise_amp_loc: Option<glow::UniformLocation>,
+    #[cfg(target_os = "linux")]
+    pub u_asgsr_oes_frame_idx_loc: Option<glow::UniformLocation>,
     /// Kept so SGSR/FSR1/RCAS can be linked lazily after startup.
     #[cfg(target_os = "linux")]
     pub comp_vs: Option<glow::Shader>,
@@ -956,6 +1211,8 @@ pub struct WindowInstance {
     pub last_input_device: Option<String>,
     #[cfg(target_os = "linux")]
     pub nested_compositor: Option<Arc<parking_lot::Mutex<crate::wayland::LotusWaylandServer>>>,
+    #[cfg(target_os = "linux")]
+    pub wayland_input: Option<crate::wayland::input_pipe::WaylandInputHandle>,
     /// Output-scoped VRR vs fixed-VSync presentation clock.
     #[cfg(target_os = "linux")]
     pub pacing_policy: crate::pacing::PacingPolicy,
@@ -967,6 +1224,12 @@ pub struct WindowInstance {
     /// Slow nested FrameDone while host is occluded (Guard A).
     #[cfg(target_os = "linux")]
     pub last_occluded_frame_done: Option<std::time::Instant>,
+    /// SoftFifo: `scene_tex` already holds an unswapped frame waiting for the swap gate.
+    #[cfg(target_os = "linux")]
+    pub scene_ready_for_swap: bool,
+    /// Low-res 32x18 async GL readback probe on the primary game surface.
+    #[cfg(target_os = "linux")]
+    pub game_activity_probe: crate::gl::game_activity::GameActivityProbe,
 }
 
 impl WindowInstance {
@@ -1340,6 +1603,159 @@ impl WindowInstance {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn link_asgsr_variant(&mut self, vs: glow::Shader, external: bool) -> Option<glow::Program> {
+        use glow::HasContext;
+        unsafe {
+            let program = self.gl.create_program().ok()?;
+            let fs = self.gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
+            self.gl
+                .shader_source(fs, &a_sgsr_fragment_source(external));
+            self.gl.compile_shader(fs);
+            if !self.gl.get_shader_compile_status(fs) {
+                log::warn!(
+                    "[lotus-asgsr] compile failed (external={external}): {}",
+                    self.gl.get_shader_info_log(fs)
+                );
+                self.gl.delete_shader(fs);
+                self.gl.delete_program(program);
+                return None;
+            }
+            self.gl.attach_shader(program, vs);
+            self.gl.attach_shader(program, fs);
+            self.gl.link_program(program);
+            self.gl.detach_shader(program, vs);
+            self.gl.detach_shader(program, fs);
+            self.gl.delete_shader(fs);
+            if !self.gl.get_program_link_status(program) {
+                log::warn!(
+                    "[lotus-asgsr] link failed (external={external}): {}",
+                    self.gl.get_program_info_log(program)
+                );
+                self.gl.delete_program(program);
+                return None;
+            }
+            let size = self.gl.get_uniform_location(program, "u_size");
+            let radius = self.gl.get_uniform_location(program, "u_radius");
+            let flip = self.gl.get_uniform_location(program, "u_flip_y");
+            let texel = self.gl.get_uniform_location(program, "u_texel_size");
+            let src = self.gl.get_uniform_location(program, "u_src_size");
+            let var_floor = self.gl.get_uniform_location(program, "u_variance_floor");
+            let var_ceil = self.gl.get_uniform_location(program, "u_variance_ceil");
+            let diag = self.gl.get_uniform_location(program, "u_diag_weight");
+            let dither = self.gl.get_uniform_location(program, "u_dither_amp");
+            let tangent = self.gl.get_uniform_location(program, "u_tangent_shift");
+            let edge_sharp = self.gl.get_uniform_location(program, "u_edge_sharpness");
+            let noise_enable =
+                self.gl
+                    .get_uniform_location(program, "u_perceptual_noise_enable");
+            let noise_amp = self
+                .gl
+                .get_uniform_location(program, "u_perceptual_noise_amp");
+            let frame_idx = self.gl.get_uniform_location(program, "u_frame_idx");
+            if let Some(u_tex) = self.gl.get_uniform_location(program, "u_texture") {
+                self.gl.use_program(Some(program));
+                self.gl.uniform_1_i32(Some(&u_tex), 0);
+                self.gl
+                    .uniform_1_f32(var_floor.as_ref(), asgsr_variance_floor());
+                self.gl
+                    .uniform_1_f32(var_ceil.as_ref(), asgsr_variance_ceil());
+                self.gl.uniform_1_f32(diag.as_ref(), asgsr_diag_weight());
+                self.gl.uniform_1_f32(dither.as_ref(), asgsr_dither_amp());
+                self.gl
+                    .uniform_1_f32(tangent.as_ref(), asgsr_tangent_shift());
+                self.gl
+                    .uniform_1_f32(edge_sharp.as_ref(), asgsr_edge_sharpness());
+                self.gl.uniform_1_i32(
+                    noise_enable.as_ref(),
+                    if asgsr_perceptual_noise() { 1 } else { 0 },
+                );
+                self.gl
+                    .uniform_1_f32(noise_amp.as_ref(), asgsr_perceptual_noise_amp());
+                self.gl.uniform_1_i32(frame_idx.as_ref(), 0);
+                self.gl.use_program(None);
+            }
+            if external {
+                self.u_asgsr_oes_size_loc = size;
+                self.u_asgsr_oes_radius_loc = radius;
+                self.u_asgsr_oes_flip_loc = flip;
+                self.u_asgsr_oes_texel_loc = texel;
+                self.u_asgsr_oes_src_loc = src;
+                self.u_asgsr_oes_var_floor_loc = var_floor;
+                self.u_asgsr_oes_var_ceil_loc = var_ceil;
+                self.u_asgsr_oes_diag_loc = diag;
+                self.u_asgsr_oes_dither_loc = dither;
+                self.u_asgsr_oes_tangent_loc = tangent;
+                self.u_asgsr_oes_edge_sharp_loc = edge_sharp;
+                self.u_asgsr_oes_noise_enable_loc = noise_enable;
+                self.u_asgsr_oes_noise_amp_loc = noise_amp;
+                self.u_asgsr_oes_frame_idx_loc = frame_idx;
+            } else {
+                self.u_asgsr_size_loc = size;
+                self.u_asgsr_radius_loc = radius;
+                self.u_asgsr_flip_loc = flip;
+                self.u_asgsr_texel_loc = texel;
+                self.u_asgsr_src_loc = src;
+                self.u_asgsr_var_floor_loc = var_floor;
+                self.u_asgsr_var_ceil_loc = var_ceil;
+                self.u_asgsr_diag_loc = diag;
+                self.u_asgsr_dither_loc = dither;
+                self.u_asgsr_tangent_loc = tangent;
+                self.u_asgsr_edge_sharp_loc = edge_sharp;
+                self.u_asgsr_noise_enable_loc = noise_enable;
+                self.u_asgsr_noise_amp_loc = noise_amp;
+                self.u_asgsr_frame_idx_loc = frame_idx;
+            }
+            Some(program)
+        }
+    }
+
+    /// Compile A-SGSR programs on demand (GL thread). Safe to call repeatedly.
+    #[cfg(target_os = "linux")]
+    pub fn ensure_asgsr_programs(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static OES_TRIED: AtomicBool = AtomicBool::new(false);
+
+        if self.asgsr_program.is_some() {
+            if self.asgsr_program_oes.is_none() && !OES_TRIED.swap(true, Ordering::Relaxed) {
+                if let Some(vs) = self.comp_vs {
+                    self.asgsr_program_oes = self.link_asgsr_variant(vs, true);
+                    if self.asgsr_program_oes.is_none() {
+                        log::warn!(
+                            "[lotus-asgsr] OES variant unavailable (ok — DMA-BUF uses sampler2D)"
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        let Some(vs) = self.comp_vs else {
+            log::warn!("[lotus-asgsr] ensure skipped: composition VS not kept");
+            return;
+        };
+        self.asgsr_program = self.link_asgsr_variant(vs, false);
+        if !OES_TRIED.swap(true, Ordering::Relaxed) {
+            self.asgsr_program_oes = self.link_asgsr_variant(vs, true);
+            if self.asgsr_program_oes.is_none() {
+                log::warn!("[lotus-asgsr] OES variant unavailable (ok — DMA-BUF uses sampler2D)");
+            }
+        }
+        if self.asgsr_program.is_some() {
+            log::info!(
+                "[lotus-asgsr] lazy link 2d=true oes={} floor={:.4} ceil={:.4} diag={:.3} dither={:.3} tangent={:.3} bite={:.3}",
+                self.asgsr_program_oes.is_some(),
+                asgsr_variance_floor(),
+                asgsr_variance_ceil(),
+                asgsr_diag_weight(),
+                asgsr_dither_amp(),
+                asgsr_tangent_shift(),
+                asgsr_edge_sharpness()
+            );
+        } else {
+            log::error!("[lotus-asgsr] lazy link FAILED (2d) — draws will use bilinear");
+        }
+    }
+
     /// Compile FSR1 EASU + RCAS on demand (GL thread).
     ///
     /// `sampler2D` EASU is required. OES is optional and tried once — missing
@@ -1401,6 +1817,7 @@ impl WindowInstance {
         let cfg = host_upscale_config();
         match cfg.mode {
             HostUpscale::Sgsr => self.ensure_sgsr_programs(),
+            HostUpscale::Asgsr => self.ensure_asgsr_programs(),
             HostUpscale::Fsr1 => self.ensure_fsr1_programs(),
             HostUpscale::Anime4k => self.ensure_anime4k_pipeline(),
             HostUpscale::Off => {}

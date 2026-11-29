@@ -14,6 +14,12 @@ Lotus can host nested Wayland/Xwayland clients inside a pane (games surfaces, si
 
 Gamescope / Steam Game Mode host tagging still runs when the session is detected, with or without nesting.
 
+## Gamescope ScreenCast (Go Live)
+
+**Gamescope-as-session** (Steam Game Mode, `XDG_CURRENT_DESKTOP` contains `gamescope`, or `ATRIUM_OWN_SCREENCAST=1`): Lotus claims `org.freedesktop.impl.portal.desktop.atrium`, shows Atrium’s share picker, then returns Gamescope’s PipeWire node. Atrium forces XDP onto `gamescope-portals.conf` for that run and restores the prior desktop on exit.
+
+**Desktop session** (GNOME/KDE/…, even with nested gamescope): Atrium does **not** own ScreenCast. Host XDP + their chooser handle share (e.g. pick the Atrium window). Override with `ATRIUM_SCREENCAST=1` / `0` if needed.
+
 ## Nest window APIs
 
 ```js

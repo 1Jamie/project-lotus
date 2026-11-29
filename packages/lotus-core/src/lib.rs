@@ -32,7 +32,11 @@ pub mod wayland;
 #[cfg(target_os = "linux")]
 pub mod dbus_notify;
 #[cfg(target_os = "linux")]
+pub mod dbus_screencast;
+#[cfg(target_os = "linux")]
 pub mod evdev_pad;
+#[cfg(target_os = "linux")]
+pub mod evdev_mouse;
 
 use crate::window_state::WindowStateManager;
 pub use app::*;
@@ -505,7 +509,15 @@ impl WindowHandle {
                 "sgsrEdgeThreshold": 8.0 / 255.0,
                 "sgsrEdgeSharpness": 2.0,
                 "sgsrUseEdgeDirection": true,
-                "rcasSharpnessStops": 0.2,
+                "asgsrVarianceFloor": 0.020,
+                "asgsrVarianceCeil": 0.065,
+                "asgsrDiagWeight": 0.40,
+                "asgsrDitherAmp": 0.30,
+                "asgsrTangentShift": 0.35,
+                "asgsrEdgeSharpness": 0.35,
+                "asgsrPerceptualNoise": true,
+                "asgsrPerceptualNoiseAmp": 0.03,
+                "rcasSharpnessStops": 0.15,
                 "anime4kMode": "a",
                 "anime4kTier": "m",
                 "anime4kPlusA": false,
@@ -522,6 +534,14 @@ impl WindowHandle {
                 "sgsrEdgeThreshold": c.sgsr_edge_threshold,
                 "sgsrEdgeSharpness": c.sgsr_edge_sharpness,
                 "sgsrUseEdgeDirection": c.sgsr_use_edge_direction,
+                "asgsrVarianceFloor": c.asgsr_variance_floor,
+                "asgsrVarianceCeil": c.asgsr_variance_ceil,
+                "asgsrDiagWeight": c.asgsr_diag_weight,
+                "asgsrDitherAmp": c.asgsr_dither_amp,
+                "asgsrTangentShift": c.asgsr_tangent_shift,
+                "asgsrEdgeSharpness": c.asgsr_edge_sharpness,
+                "asgsrPerceptualNoise": c.asgsr_perceptual_noise,
+                "asgsrPerceptualNoiseAmp": c.asgsr_perceptual_noise_amp,
                 "rcasSharpnessStops": c.rcas_sharpness_stops,
                 "anime4kMode": c.anime4k_mode,
                 "anime4kTier": c.anime4k_tier,
@@ -532,8 +552,7 @@ impl WindowHandle {
     }
 
     /// Apply host upscaler / RCAS config (lazy-links shaders on the GL thread).
-    /// `config_json` keys: mode, sharpenRcas, sgsrEdgeThreshold, sgsrEdgeSharpness,
-    /// sgsrUseEdgeDirection, rcasSharpnessStops.
+    /// `config_json` keys: mode, sharpenRcas, sgsr*, asgsr*, rcasSharpnessStops, anime4k*.
     #[napi]
     pub fn set_host_upscale(&self, config_json: String) {
         #[cfg(not(target_os = "linux"))]
@@ -546,6 +565,24 @@ impl WindowHandle {
             let _ = proxy.send_event(EngineCommand::ApplyHostUpscale {
                 window_id: self.id.clone(),
                 config_json,
+            });
+        }
+    }
+
+    /// Enable or disable the 32x18 compositor probe on the primary game surface.
+    #[napi]
+    pub fn set_game_activity_probe(&self, enabled: bool, interval_ms: Option<u32>) {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (enabled, interval_ms);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(EngineCommand::SetGameActivityProbe {
+                window_id: self.id.clone(),
+                enabled,
+                interval_ms,
             });
         }
     }
@@ -979,6 +1016,10 @@ impl App {
             } else {
                eprintln!("[PROFILE] Did NOT set GTK_THEME (mode was not Dark)");
             }
+            // Claim ScreenCast bus name as early as possible so XDP can find us
+            // before Vesktop/Discord hit Share (window id matches atrium shell).
+            crate::dbus_screencast::set_host_callback(callback.clone());
+            crate::dbus_screencast::ensure_started("atrium-hud-window");
         }
 
         // 1. Initialize global app state
@@ -1164,6 +1205,19 @@ pub fn create_window(options: WindowOptions) -> WindowHandle {
     WindowHandle {
         id: window_id,
     }
+}
+
+/// Resolve a Gamescope ScreenCast share picker (Atrium UI → portal Start()).
+#[cfg(target_os = "linux")]
+#[napi(js_name = "resolveScreenCastPick")]
+pub fn resolve_screencast_pick(request_id: String, accepted: bool) -> bool {
+    crate::dbus_screencast::resolve_pick(&request_id, accepted)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[napi(js_name = "resolveScreenCastPick")]
+pub fn resolve_screencast_pick(_request_id: String, _accepted: bool) -> bool {
+    false
 }
 
 // ------------------------------------------------------------------

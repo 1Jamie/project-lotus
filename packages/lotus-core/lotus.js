@@ -68,6 +68,7 @@ if (process.platform === 'win32') {
 const {
     App,
     createWindow,
+    resolveScreenCastPick,
     allocateRemotePaneShm,
     resetRemotePaneShm,
     createControlSocketPair,
@@ -2861,48 +2862,55 @@ class ServoWindow extends EventEmitter {
 
     /**
      * Host nest upscaler / RCAS config.
-     * @returns {{ mode: 'off'|'sgsr'|'fsr1', sharpenRcas: boolean, sgsrEdgeThreshold: number, sgsrEdgeSharpness: number, sgsrUseEdgeDirection: boolean, rcasSharpnessStops: number }}
+     * @returns {{ mode: 'off'|'sgsr'|'asgsr'|'fsr1'|'anime4k', sharpenRcas: boolean, sgsrEdgeThreshold: number, sgsrEdgeSharpness: number, sgsrUseEdgeDirection: boolean, asgsrVarianceFloor: number, asgsrVarianceCeil: number, asgsrDiagWeight: number, asgsrDitherAmp: number, asgsrTangentShift: number, asgsrEdgeSharpness: number, rcasSharpnessStops: number }}
      */
     getHostUpscale() {
+        const fallback = {
+            mode: 'off',
+            sharpenRcas: false,
+            sgsrEdgeThreshold: 8 / 255,
+            sgsrEdgeSharpness: 2,
+            sgsrUseEdgeDirection: true,
+            asgsrVarianceFloor: 0.02,
+            asgsrVarianceCeil: 0.065,
+            asgsrDiagWeight: 0.4,
+            asgsrDitherAmp: 0.3,
+            asgsrTangentShift: 0.35,
+            asgsrEdgeSharpness: 0.35,
+            asgsrPerceptualNoise: true,
+            asgsrPerceptualNoiseAmp: 0.03,
+            rcasSharpnessStops: 0.15,
+            anime4kMode: 'a',
+            anime4kTier: 'm',
+            anime4kPlusA: false,
+        };
         if (!this.handle || typeof this.handle.getHostUpscale !== 'function') {
-            return {
-                mode: 'off',
-                sharpenRcas: false,
-                sgsrEdgeThreshold: 8 / 255,
-                sgsrEdgeSharpness: 2,
-                sgsrUseEdgeDirection: true,
-                rcasSharpnessStops: 0.2,
-                anime4kMode: 'a',
-                anime4kTier: 'm',
-                anime4kPlusA: false,
-            };
+            return fallback;
         }
         try {
             const raw = this.handle.getHostUpscale();
             return typeof raw === 'string' ? JSON.parse(raw) : raw;
         } catch (_) {
-            return {
-                mode: 'off',
-                sharpenRcas: false,
-                sgsrEdgeThreshold: 8 / 255,
-                sgsrEdgeSharpness: 2,
-                sgsrUseEdgeDirection: true,
-                rcasSharpnessStops: 0.2,
-                anime4kMode: 'a',
-                anime4kTier: 'm',
-                anime4kPlusA: false,
-            };
+            return fallback;
         }
     }
 
     /**
      * Apply host upscaler / RCAS (shaders link lazily on first use).
      * @param {object} cfg
-     * @param {'off'|'sgsr'|'fsr1'|'anime4k'} [cfg.mode]
+     * @param {'off'|'sgsr'|'asgsr'|'fsr1'|'anime4k'} [cfg.mode]
      * @param {boolean} [cfg.sharpenRcas]
      * @param {number} [cfg.sgsrEdgeThreshold] 0–1 (or >1 as /255)
      * @param {number} [cfg.sgsrEdgeSharpness]
      * @param {boolean} [cfg.sgsrUseEdgeDirection]
+     * @param {number} [cfg.asgsrVarianceFloor]
+     * @param {number} [cfg.asgsrVarianceCeil]
+     * @param {number} [cfg.asgsrDiagWeight]
+     * @param {number} [cfg.asgsrDitherAmp]
+     * @param {number} [cfg.asgsrTangentShift]
+     * @param {number} [cfg.asgsrEdgeSharpness]
+     * @param {boolean} [cfg.asgsrPerceptualNoise]
+     * @param {number} [cfg.asgsrPerceptualNoiseAmp]
      * @param {number} [cfg.rcasSharpnessStops]
      * @param {'a'|'b'|'c'} [cfg.anime4kMode]
      * @param {'s'|'m'|'l'|'vl'|'ul'} [cfg.anime4kTier]
@@ -2920,6 +2928,10 @@ class ServoWindow extends EventEmitter {
         const cur = this.getHostUpscale();
         let threshold = cfg.sgsrEdgeThreshold != null ? Number(cfg.sgsrEdgeThreshold) : cur.sgsrEdgeThreshold;
         if (Number.isFinite(threshold) && threshold > 1) threshold = threshold / 255;
+        const numOr = (v, fallback) => {
+            const n = Number(v);
+            return Number.isFinite(n) ? n : fallback;
+        };
         const payload = {
             mode: cfg.mode != null ? String(cfg.mode) : cur.mode,
             sharpenRcas: cfg.sharpenRcas != null ? !!cfg.sharpenRcas : !!cur.sharpenRcas,
@@ -2930,6 +2942,40 @@ class ServoWindow extends EventEmitter {
                 cfg.sgsrUseEdgeDirection != null
                     ? !!cfg.sgsrUseEdgeDirection
                     : !!cur.sgsrUseEdgeDirection,
+            asgsrVarianceFloor: numOr(
+                cfg.asgsrVarianceFloor != null ? cfg.asgsrVarianceFloor : cur.asgsrVarianceFloor,
+                0.02
+            ),
+            asgsrVarianceCeil: numOr(
+                cfg.asgsrVarianceCeil != null ? cfg.asgsrVarianceCeil : cur.asgsrVarianceCeil,
+                0.065
+            ),
+            asgsrDiagWeight: numOr(
+                cfg.asgsrDiagWeight != null ? cfg.asgsrDiagWeight : cur.asgsrDiagWeight,
+                0.4
+            ),
+            asgsrDitherAmp: numOr(
+                cfg.asgsrDitherAmp != null ? cfg.asgsrDitherAmp : cur.asgsrDitherAmp,
+                0.3
+            ),
+            asgsrTangentShift: numOr(
+                cfg.asgsrTangentShift != null ? cfg.asgsrTangentShift : cur.asgsrTangentShift,
+                0.35
+            ),
+            asgsrEdgeSharpness: numOr(
+                cfg.asgsrEdgeSharpness != null ? cfg.asgsrEdgeSharpness : cur.asgsrEdgeSharpness,
+                0.35
+            ),
+            asgsrPerceptualNoise:
+                cfg.asgsrPerceptualNoise != null
+                    ? !!cfg.asgsrPerceptualNoise
+                    : cur.asgsrPerceptualNoise !== false,
+            asgsrPerceptualNoiseAmp: numOr(
+                cfg.asgsrPerceptualNoiseAmp != null
+                    ? cfg.asgsrPerceptualNoiseAmp
+                    : cur.asgsrPerceptualNoiseAmp,
+                0.03
+            ),
             rcasSharpnessStops:
                 cfg.rcasSharpnessStops != null ? Number(cfg.rcasSharpnessStops) : cur.rcasSharpnessStops,
         };
@@ -2940,12 +2986,32 @@ class ServoWindow extends EventEmitter {
             sgsr_edge_threshold: payload.sgsrEdgeThreshold,
             sgsr_edge_sharpness: payload.sgsrEdgeSharpness,
             sgsr_use_edge_direction: payload.sgsrUseEdgeDirection,
+            asgsr_variance_floor: payload.asgsrVarianceFloor,
+            asgsr_variance_ceil: payload.asgsrVarianceCeil,
+            asgsr_diag_weight: payload.asgsrDiagWeight,
+            asgsr_dither_amp: payload.asgsrDitherAmp,
+            asgsr_tangent_shift: payload.asgsrTangentShift,
+            asgsr_edge_sharpness: payload.asgsrEdgeSharpness,
+            asgsr_perceptual_noise: payload.asgsrPerceptualNoise,
+            asgsr_perceptual_noise_amp: payload.asgsrPerceptualNoiseAmp,
             rcas_sharpness_stops: payload.rcasSharpnessStops,
             anime4k_mode: cfg.anime4kMode != null ? String(cfg.anime4kMode) : (cur.anime4kMode || 'a'),
             anime4k_tier: cfg.anime4kTier != null ? String(cfg.anime4kTier) : (cur.anime4kTier || 'm'),
             anime4k_plus_a: cfg.anime4kPlusA != null ? !!cfg.anime4kPlusA : !!cur.anime4kPlusA,
         };
         this.handle.setHostUpscale(JSON.stringify(rustPayload));
+    }
+
+    /**
+     * Enable or disable the 32x18 compositor probe on the primary game surface.
+     * @param {boolean} enabled
+     * @param {number} [intervalMs=200]
+     */
+    setGameActivityProbe(enabled, intervalMs = 200) {
+        if (!this.handle || typeof this.handle.setGameActivityProbe !== 'function') return;
+        const ms = Number(intervalMs);
+        const clamped = Number.isFinite(ms) ? Math.max(100, Math.min(2000, Math.round(ms))) : 200;
+        this.handle.setGameActivityProbe(!!enabled, clamped);
     }
 
     /**
@@ -3607,6 +3673,7 @@ module.exports = {
     LayoutBuilder,
     Anchor,
     ipcMain,
+    resolveScreenCastPick,
     respawnCrashedSurface,
     showHostCrashChrome,
     app: {

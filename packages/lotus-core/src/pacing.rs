@@ -5,7 +5,7 @@ use crate::app::is_gamescope_session_pub;
 #[cfg(target_os = "linux")]
 use crate::window::WindowInstance;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
@@ -90,39 +90,79 @@ fn pacing_override() -> Option<PacingPolicy> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn encode_vrr_cache(value: Option<bool>) -> u8 {
+    match value {
+        None => 1,
+        Some(false) => 2,
+        Some(true) => 3,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn decode_vrr_cache(raw: u8) -> Option<bool> {
+    match raw {
+        2 => Some(false),
+        3 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn vrr_label(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "unreadable",
+    }
+}
+
 /// `VRR_ENABLED` on every CRTC that is actually scanning a connected output.
 ///
 /// Steam and gamescope advertise adaptive sync to the client even when the
 /// docked panel is locked. The CRTC flag is the scanout. `None` means DRM
 /// could not be read; callers keep the gamescope-session fallback.
+///
+/// Polled on a background thread every 2s so `DRM_IOCTL_MODE_GETCONNECTOR`
+/// never stalls the host present thread.
 #[cfg(target_os = "linux")]
 fn output_vrr_enabled() -> Option<bool> {
-    use std::sync::Mutex;
-    use std::time::Instant;
-    static CACHE: Mutex<Option<(Instant, Option<bool>)>> = Mutex::new(None);
-    let now = Instant::now();
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((at, value)) = *guard {
-            if now.duration_since(at) < Duration::from_millis(250) {
-                return value;
-            }
-        }
+    static VRR_CACHE: AtomicU8 = AtomicU8::new(0);
+    static VRR_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+
+    let cached = VRR_CACHE.load(Ordering::Acquire);
+    if cached != 0 {
+        return decode_vrr_cache(cached);
     }
-    let value = probe_output_vrr();
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = guard.map(|(_, v)| v);
-    if prev != Some(value) {
-        log::info!(
-            "[lotus-pacing] scanout VRR_ENABLED={}",
-            match value {
-                Some(true) => "1",
-                Some(false) => "0",
-                None => "unreadable",
-            }
-        );
+
+    let initial = probe_output_vrr();
+    let encoded = encode_vrr_cache(initial);
+    if VRR_CACHE
+        .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        log::info!("[lotus-pacing] scanout VRR_ENABLED={}", vrr_label(initial));
     }
-    *guard = Some((now, value));
-    value
+
+    if !VRR_THREAD_STARTED.swap(true, Ordering::AcqRel) {
+        let _ = std::thread::Builder::new()
+            .name("atrium-vrr-probe".into())
+            .spawn(move || {
+                let mut prev = VRR_CACHE.load(Ordering::Acquire);
+                loop {
+                    std::thread::sleep(Duration::from_millis(2000));
+                    let value = probe_output_vrr();
+                    let next = encode_vrr_cache(value);
+                    if next != prev {
+                        VRR_CACHE.store(next, Ordering::Release);
+                        log::info!("[lotus-pacing] scanout VRR_ENABLED={}", vrr_label(value));
+                        prev = next;
+                    }
+                }
+            });
+    }
+
+    decode_vrr_cache(VRR_CACHE.load(Ordering::Acquire))
 }
 
 #[cfg(target_os = "linux")]
@@ -269,7 +309,12 @@ unsafe fn scan_drm_fd(fd: libc::c_int) -> Option<Vec<bool>> {
     let mut enabled = Vec::new();
     for &connector_id in conns.iter().take(res.count_connectors as usize) {
         let mut conn = std::mem::zeroed::<DrmModeGetConnector>();
+        let mut dummy_mode = [0u8; 68];
         conn.connector_id = connector_id;
+        // drmModeGetConnectorCurrent pattern: non-zero count_modes/modes_ptr
+        // avoids kernel-triggered EDID I2C/DP-AUX hardware probes.
+        conn.count_modes = 1;
+        conn.modes_ptr = dummy_mode.as_mut_ptr() as u64;
         if libc::ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn) != 0 {
             continue;
         }
@@ -395,6 +440,16 @@ pub fn fixed_software_fifo(instance: &WindowInstance) -> bool {
     instance.pacing_policy == PacingPolicy::FixedVsyncLocked && wants_immediate_swap(instance)
 }
 
+/// Unified SoftFifo enforcement predicate shared by `about_to_wait`, `RedrawRequested`,
+/// and `atrium_host_present` so `UiIdle` never falls back to a relative timer while
+/// the presenter still enforces the absolute deadline grid.
+#[cfg(target_os = "linux")]
+pub fn soft_fifo_enforced(instance: &WindowInstance) -> bool {
+    window_is_viewable(instance)
+        && fixed_software_fifo(instance)
+        && (instance.game_mode || present_activity(instance) == PresentActivity::GameActive)
+}
+
 /// Hold nest `previous_dmabuf` across the spare vblank under gamescope Fixed.
 /// Releasing on the non-blocking swap return lets DXVK rewrite a buffer that may
 /// still be the mailbox "previous" on the next outer scan.
@@ -515,16 +570,34 @@ fn clock_nanosleep_abs(deadline_ns: u64) {
     }
 }
 
-/// Lead time before `next_deadline` at which we issue eglSwapBuffers so the
-/// DMA-BUF lands in gamescope's CVBlankTimer latch window.
+/// Target lead time before `next_deadline` at which we issue `eglSwapBuffers`
+/// so the DMA-BUF finishes and lands cleanly *before* outer Gamescope's
+/// `CVBlankTimer` ~2.5–3.0 ms red zone.
 #[cfg(target_os = "linux")]
-pub const SWAP_LEAD_NS: u64 = 1_250_000; // 1.25 ms
+pub const SWAP_LEAD_NS: u64 = 3_500_000; // 3.5 ms
+
+/// Refresh-rate-adaptive swap lead so high-refresh panels (120/144/240 Hz)
+/// keep proportional margin without exceeding 1/3 of the refresh period.
+pub fn compute_swap_lead_ns(period_ns: u64) -> u64 {
+    let min_lead = 1_000_000u64.min(period_ns / 2);
+    SWAP_LEAD_NS.min(period_ns / 3).max(min_lead)
+}
 
 /// Minimum SoftFifo budget (ms) required to run Servo/HUD paint on a game-driven
 /// present. Below this we composite the last overlay FBOs and keep `needs_repaint`
 /// so a later tick (or UiIdle) can catch up without blowing the gate.
-#[cfg(target_os = "linux")]
 pub const OVERLAY_PAINT_MIN_BUDGET_MS: f32 = 4.0;
+
+/// Maximum duration (ms) a visible Servo overlay paint may be deferred post-swap
+/// before forcing a catch-up paint so steady HUD updates (e.g. 4 Hz telemetry) cannot starve.
+pub const POST_SWAP_OVERLAY_MAX_DEFER_MS: u64 = 100;
+
+/// Minimum remaining SoftFifo budget (ms) to opportunistically paint a visible Servo
+/// overlay post-swap, scaled to 25% of the refresh period and capped at 4.0 ms.
+pub fn compute_post_swap_overlay_min_budget_ms(refresh_rate_millihertz: u32) -> f32 {
+    let period_ms = 1_000_000.0 / refresh_rate_millihertz.max(1) as f32;
+    (period_ms * 0.25).min(OVERLAY_PAINT_MIN_BUDGET_MS)
+}
 
 /// Next SoftFifo sleep-until (CLOCK_MONOTONIC ns) published for overlay budgeting.
 #[cfg(target_os = "linux")]
@@ -573,6 +646,95 @@ pub fn soft_fifo_gate_instant() -> Option<std::time::Instant> {
     Some(std::time::Instant::now() + Duration::from_nanos(until - now))
 }
 
+/// Upcoming composite deadline (`CLOCK_MONOTONIC` ns) derived from the armed
+/// SoftFifo swap gate minus `predicted_draw_ms()`.
+#[cfg(target_os = "linux")]
+pub fn soft_fifo_next_composite_ns() -> Option<u64> {
+    if SOFT_FIFO_GATE_ARMED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let gate_ns = SOFT_FIFO_NEXT_GATE_NS.load(Ordering::Acquire);
+    if gate_ns == 0 {
+        return None;
+    }
+    let draw_ns = (predicted_draw_ms() as f64 * 1_000_000.0).round() as u64;
+    Some(gate_ns.saturating_sub(draw_ns))
+}
+
+/// Rolling composite times. A raw mean underestimates a spike and the frame
+/// misses the 8.33ms slot. Wake from the wider of p95 and mean+1.5·σ.
+#[cfg(target_os = "linux")]
+struct DrawBudget {
+    samples: std::collections::VecDeque<f32>,
+}
+
+#[cfg(target_os = "linux")]
+fn draw_budget() -> &'static std::sync::Mutex<DrawBudget> {
+    static BUDGET: std::sync::OnceLock<std::sync::Mutex<DrawBudget>> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(|| {
+        std::sync::Mutex::new(DrawBudget {
+            samples: std::collections::VecDeque::with_capacity(60),
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn note_composite_ms(ms: f32) {
+    if !ms.is_finite() || ms < 0.0 {
+        return;
+    }
+    let mut budget = draw_budget().lock().unwrap_or_else(|e| e.into_inner());
+    if budget.samples.len() == 60 {
+        budget.samples.pop_front();
+    }
+    budget.samples.push_back(ms);
+}
+
+/// Milliseconds to reserve before the swap gate. Floor 1.5ms, cap 12ms.
+#[cfg(target_os = "linux")]
+pub fn predicted_draw_ms() -> f32 {
+    let budget = draw_budget().lock().unwrap_or_else(|e| e.into_inner());
+    if budget.samples.is_empty() {
+        return 2.0;
+    }
+    let n = budget.samples.len() as f32;
+    let mean = budget.samples.iter().sum::<f32>() / n;
+    let var = budget
+        .samples
+        .iter()
+        .map(|s| {
+            let d = *s - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / n;
+    let widened = mean + 1.5 * var.sqrt();
+    let mut sorted: Vec<f32> = budget.samples.iter().copied().collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((sorted.len() - 1) as f32 * 0.95).round() as usize;
+    let p95 = sorted[idx.min(sorted.len() - 1)];
+    widened.max(p95).clamp(1.5, 12.0)
+}
+
+/// Start composite this long before the swap gate, so FSR finishes inside the slot.
+/// Matches `soft_fifo_composite_instant()` (`gate - predicted_draw_ms()`) so we don't
+/// composite 3ms early only to defer and re-enter at the gate.
+#[cfg(target_os = "linux")]
+pub fn soft_fifo_composite_due() -> bool {
+    match soft_fifo_budget_ms() {
+        None => true,
+        Some(ms) => ms <= predicted_draw_ms().max(SOFT_FIFO_INLINE_WAIT_MS),
+    }
+}
+
+/// Wall time to wake the event loop so composite can finish before the gate.
+#[cfg(target_os = "linux")]
+pub fn soft_fifo_composite_instant() -> Option<std::time::Instant> {
+    let gate = soft_fifo_gate_instant()?;
+    let reserve = Duration::from_secs_f32(predicted_draw_ms() / 1000.0);
+    Some(gate.checked_sub(reserve).unwrap_or_else(std::time::Instant::now))
+}
+
 /// SoftFifo gate is due (or within the inline phase-polish window).
 /// Used by `about_to_wait` so DeviceEvent wakes only re-arm `WaitUntil` and do
 /// **not** `request_redraw` / present early.
@@ -595,6 +757,9 @@ pub enum SoftFifoWait {
     Ready { gate_ms: f32 },
     /// Still early — skip swap; `about_to_wait` holds `WaitUntil(gate)`.
     Deferred { remaining_ms: f32 },
+    /// Composite finished after this deadline. Do not submit a late flip.
+    /// The deadline is already armed for the next vblank.
+    Missed,
 }
 
 /// Game-driven SoftFifo: optionally skip Servo overlay paint when the gate is
@@ -661,7 +826,7 @@ impl SoftFifoPacer {
         Self {
             next_deadline_ns: 0,
             period_ns,
-            swap_lead_ns: SWAP_LEAD_NS.min(period_ns / 4),
+            swap_lead_ns: compute_swap_lead_ns(period_ns),
             last_phase_err_ns: 0,
             phase_slips: 0,
         }
@@ -671,7 +836,7 @@ impl SoftFifoPacer {
         let period_ns = period_ns.max(1_000_000);
         if self.period_ns != period_ns {
             self.period_ns = period_ns;
-            self.swap_lead_ns = SWAP_LEAD_NS.min(period_ns / 4);
+            self.swap_lead_ns = compute_swap_lead_ns(period_ns);
         }
     }
 
@@ -701,6 +866,13 @@ impl SoftFifoPacer {
         }
         let sleep_until = self.next_deadline_ns.saturating_sub(self.swap_lead_ns);
         self.publish_next_gate();
+        // Past the deadline: a flip now lands in the next scan and the pacer
+        // then skips another period (the 8.33/16.67 mix). Hold this image.
+        const LATE_SLACK_NS: u64 = 400_000;
+        if now > self.next_deadline_ns.saturating_add(LATE_SLACK_NS) {
+            self.arm_next_deadline(now);
+            return SoftFifoWait::Missed;
+        }
         if sleep_until <= now {
             return SoftFifoWait::Ready { gate_ms: 0.0 };
         }
@@ -714,6 +886,17 @@ impl SoftFifoPacer {
         SoftFifoWait::Ready {
             gate_ms: remaining_ms,
         }
+    }
+
+    fn arm_next_deadline(&mut self, now: u64) {
+        if self.next_deadline_ns == 0 {
+            self.next_deadline_ns = now.saturating_add(self.period_ns);
+        }
+        while self.next_deadline_ns <= now {
+            self.next_deadline_ns = self.next_deadline_ns.saturating_add(self.period_ns);
+            self.phase_slips = self.phase_slips.saturating_add(1);
+        }
+        self.publish_next_gate();
     }
 
     /// Advance the absolute grid after swap. Snap forward on overrun (no burst catch-up).
@@ -759,8 +942,9 @@ impl SoftFifoPacer {
             raw
         };
         self.last_phase_err_ns = phase_err;
-        // ~2% per frame — locks smoothly without stepping.
-        let nudge = phase_err / 50;
+        // Fast acquisition when > 1 ms off, smooth 6.25%/frame lock once converged.
+        let divisor = if phase_err.abs() > 1_000_000 { 8 } else { 16 };
+        let nudge = phase_err / divisor;
         if nudge != 0 {
             let next = self.next_deadline_ns as i64 + nudge;
             self.next_deadline_ns = if next < 0 { 0 } else { next as u64 };
@@ -1035,5 +1219,427 @@ pub fn activity_label(activity: PresentActivity) -> &'static str {
     match activity {
         PresentActivity::GameActive => "GameActive",
         PresentActivity::UiIdle => "UiIdle",
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn jit_frame_done_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("ATRIUM_JIT_FRAMEDONE").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub const JIT_SAFETY_MARGIN_NS: u64 = 2_000_000;
+#[cfg(target_os = "linux")]
+pub const JIT_MIN_BUDGET_NS: u64 = 3_000_000;
+#[cfg(target_os = "linux")]
+pub const JIT_MISS_BACKOFF_FRAMES: u32 = 8;
+
+/// Estimates game frame render-to-commit time (`T_game`) to delay `wl_callback.done`
+/// just-in-time under Fixed VSync so input sampling lands right before the next composite.
+#[cfg(target_os = "linux")]
+pub struct JitFrameDoneEstimator {
+    pub last_frame_done_ns: u64,
+    pub awaiting_first_commit: bool,
+    pub commits_since_frame_done: u32,
+    pub mailbox_free_running: bool,
+    pub ema_render_ns: f64,
+    pub samples_ns: std::collections::VecDeque<u64>,
+    pub backoff_frames: u32,
+    pub last_jit_delay_ns: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl JitFrameDoneEstimator {
+    pub fn new() -> Self {
+        Self {
+            last_frame_done_ns: 0,
+            awaiting_first_commit: false,
+            commits_since_frame_done: 0,
+            mailbox_free_running: false,
+            ema_render_ns: 0.0,
+            samples_ns: std::collections::VecDeque::with_capacity(30),
+            backoff_frames: 0,
+            last_jit_delay_ns: 0,
+        }
+    }
+
+    pub fn note_frame_done_sent(&mut self, sent_ns: u64) {
+        if self.last_frame_done_ns != 0 && self.commits_since_frame_done <= 1 {
+            self.mailbox_free_running = false;
+        }
+        self.last_frame_done_ns = sent_ns;
+        self.awaiting_first_commit = true;
+        self.commits_since_frame_done = 0;
+    }
+
+    pub fn note_commit_ready(&mut self, ready_ns: u64, period_ns: u64) {
+        self.commits_since_frame_done = self.commits_since_frame_done.saturating_add(1);
+        if self.commits_since_frame_done >= 2 {
+            self.mailbox_free_running = true;
+            return;
+        }
+        if !self.awaiting_first_commit {
+            return;
+        }
+        self.awaiting_first_commit = false;
+        if self.last_frame_done_ns == 0 || ready_ns <= self.last_frame_done_ns || period_ns == 0 {
+            return;
+        }
+        let dt = ready_ns - self.last_frame_done_ns;
+        // Reject sub-1ms already-in-flight commits and >3-period outliers.
+        if dt < 1_000_000 || dt > period_ns.saturating_mul(3) {
+            return;
+        }
+        if self.ema_render_ns == 0.0 {
+            self.ema_render_ns = dt as f64;
+        } else {
+            self.ema_render_ns = self.ema_render_ns * 0.875 + (dt as f64) * 0.125;
+        }
+        if self.samples_ns.len() == 30 {
+            self.samples_ns.pop_front();
+        }
+        self.samples_ns.push_back(dt);
+    }
+
+    pub fn note_vblank_miss(&mut self) {
+        self.backoff_frames = JIT_MISS_BACKOFF_FRAMES;
+    }
+
+    pub fn p95_render_ns(&self) -> u64 {
+        if self.samples_ns.is_empty() {
+            return 0;
+        }
+        let mut sorted: Vec<u64> = self.samples_ns.iter().copied().collect();
+        sorted.sort_unstable();
+        let idx = ((sorted.len() - 1) as f32 * 0.95).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    pub fn compute_release_ns(
+        &mut self,
+        now_ns: u64,
+        next_composite_ns: Option<u64>,
+        period_ns: u64,
+        enabled: bool,
+    ) -> u64 {
+        if !enabled || period_ns == 0 || self.mailbox_free_running {
+            self.last_jit_delay_ns = 0;
+            return now_ns;
+        }
+        let Some(comp_ns) = next_composite_ns else {
+            self.last_jit_delay_ns = 0;
+            return now_ns;
+        };
+        if self.backoff_frames > 0 {
+            self.backoff_frames -= 1;
+            self.last_jit_delay_ns = 0;
+            return now_ns;
+        }
+        if self.samples_ns.is_empty() {
+            self.last_jit_delay_ns = 0;
+            return now_ns;
+        }
+        let p95 = self.p95_render_ns();
+        let need_ns = ((self.ema_render_ns * 1.25) as u64)
+            .max(p95)
+            .saturating_add(JIT_SAFETY_MARGIN_NS)
+            .max(JIT_MIN_BUDGET_NS);
+        if need_ns >= (period_ns.saturating_mul(4)) / 5 {
+            self.last_jit_delay_ns = 0;
+            return now_ns;
+        }
+        let max_release = comp_ns.saturating_sub(JIT_MIN_BUDGET_NS).max(now_ns);
+        let raw_target = comp_ns.saturating_sub(need_ns);
+        let target = raw_target.clamp(now_ns, max_release);
+        self.last_jit_delay_ns = target.saturating_sub(now_ns);
+        target
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn jit_estimator() -> &'static std::sync::Mutex<JitFrameDoneEstimator> {
+    static EST: std::sync::OnceLock<std::sync::Mutex<JitFrameDoneEstimator>> =
+        std::sync::OnceLock::new();
+    EST.get_or_init(|| std::sync::Mutex::new(JitFrameDoneEstimator::new()))
+}
+
+#[cfg(target_os = "linux")]
+pub fn note_frame_done_sent(sent_ns: u64) {
+    if let Ok(mut guard) = jit_estimator().lock() {
+        guard.note_frame_done_sent(sent_ns);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn note_primary_commit_ready(ready_ns: u64, period_ns: u64) {
+    if let Ok(mut guard) = jit_estimator().lock() {
+        guard.note_commit_ready(ready_ns, period_ns);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn note_jit_vblank_miss() {
+    if let Ok(mut guard) = jit_estimator().lock() {
+        guard.note_vblank_miss();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn last_jit_delay_ns() -> u64 {
+    jit_estimator()
+        .lock()
+        .map(|g| g.last_jit_delay_ns)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+pub fn compute_frame_done_release_ns(instance: &WindowInstance) -> u64 {
+    let now_ns = clock_monotonic_ns();
+    let enabled = jit_frame_done_enabled()
+        && soft_fifo_enforced(instance)
+        && present_activity(instance) == PresentActivity::GameActive;
+    let mhz = instance.refresh_rate_millihertz.max(1);
+    let period_ns = 1_000_000_000_000u64 / mhz as u64;
+    let next_comp_ns = soft_fifo_next_composite_ns();
+    jit_estimator()
+        .lock()
+        .map(|mut g| g.compute_release_ns(now_ns, next_comp_ns, period_ns, enabled))
+        .unwrap_or(now_ns)
+}
+
+#[cfg(target_os = "linux")]
+static INPUT_DIAG_HW_EVDEV: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static INPUT_DIAG_HW_X11: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static INPUT_DIAG_DRAINS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static INPUT_DIAG_FD_DRAINS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static INPUT_DIAG_FD_AGE_SUM_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static INPUT_DIAG_LAST_LOG_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+pub fn input_diag_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ATRIUM_INPUT_DIAG").is_some())
+}
+
+#[cfg(target_os = "linux")]
+pub fn note_input_hw_sample(from_evdev: bool) {
+    if !input_diag_enabled() {
+        return;
+    }
+    if from_evdev {
+        INPUT_DIAG_HW_EVDEV.fetch_add(1, Ordering::Relaxed);
+    } else {
+        INPUT_DIAG_HW_X11.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn note_input_drain(
+    _samples: u64,
+    input_age_ns: Option<u64>,
+    before_frame_done: bool,
+    jit_delay_ns: u64,
+) {
+    if !input_diag_enabled() {
+        return;
+    }
+    INPUT_DIAG_DRAINS.fetch_add(1, Ordering::Relaxed);
+    if before_frame_done {
+        if let Some(age_ns) = input_age_ns {
+            INPUT_DIAG_FD_DRAINS.fetch_add(1, Ordering::Relaxed);
+            INPUT_DIAG_FD_AGE_SUM_US.fetch_add(age_ns / 1_000, Ordering::Relaxed);
+        }
+    }
+    let now_ns = clock_monotonic_ns();
+    let prev = INPUT_DIAG_LAST_LOG_NS.load(Ordering::Relaxed);
+    if prev == 0 {
+        let _ = INPUT_DIAG_LAST_LOG_NS.compare_exchange(
+            0,
+            now_ns,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        return;
+    }
+    let elapsed_ns = now_ns.saturating_sub(prev);
+    if elapsed_ns < 1_000_000_000 {
+        return;
+    }
+    if INPUT_DIAG_LAST_LOG_NS
+        .compare_exchange(prev, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let evdev_n = INPUT_DIAG_HW_EVDEV.swap(0, Ordering::Relaxed);
+    let x11_n = INPUT_DIAG_HW_X11.swap(0, Ordering::Relaxed);
+    let drains = INPUT_DIAG_DRAINS.swap(0, Ordering::Relaxed);
+    let fd_drains = INPUT_DIAG_FD_DRAINS.swap(0, Ordering::Relaxed);
+    let fd_age_us = INPUT_DIAG_FD_AGE_SUM_US.swap(0, Ordering::Relaxed);
+    let elapsed_s = (elapsed_ns as f64 / 1_000_000_000.0).max(0.001);
+    let hw_hz = ((evdev_n + x11_n) as f64) / elapsed_s;
+    let src = if evdev_n >= x11_n && evdev_n > 0 {
+        "evdev"
+    } else if x11_n > 0 {
+        "x11"
+    } else if crate::evdev_mouse::is_supplying_mouse() {
+        "evdev(idle)"
+    } else {
+        "x11(idle)"
+    };
+    let (ema_ms, p95_ms) = jit_estimator()
+        .lock()
+        .map(|g| (g.ema_render_ns / 1_000_000.0, g.p95_render_ns() as f64 / 1_000_000.0))
+        .unwrap_or((0.0, 0.0));
+    let avg_age_ms = if fd_drains > 0 {
+        (fd_age_us as f64 / fd_drains as f64) / 1_000.0
+    } else {
+        0.0
+    };
+    let jit_ms = jit_delay_ns as f64 / 1_000_000.0;
+    log::info!(
+        "[lotus-input-diag] input_src={src} hw_hz={hw_hz:.0} drains={drains} t_game_ema={ema_ms:.2}ms t_game_p95={p95_ms:.2}ms jit_delay={jit_ms:.2}ms input_age_at_fd={avg_age_ms:.2}ms"
+    );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_fifo_pacer_defers_early_and_detects_miss() {
+        let period_ns = 16_666_667; // 60 Hz
+        let mut pacer = SoftFifoPacer::new(period_ns);
+        let now = clock_monotonic_ns();
+
+        // Far ahead of the deadline (> SWAP_LEAD_NS + SOFT_FIFO_INLINE_WAIT_MS): Deferred.
+        pacer.next_deadline_ns = now.saturating_add(10_000_000);
+        assert!(matches!(
+            pacer.wait_for_swap_slot(),
+            SoftFifoWait::Deferred { .. }
+        ));
+
+        // Past the deadline + LATE_SLACK_NS: Missed, and deadline advances past `now`.
+        pacer.next_deadline_ns = now.saturating_sub(2_000_000);
+        assert!(matches!(pacer.wait_for_swap_slot(), SoftFifoWait::Missed));
+        assert!(pacer.next_deadline_ns > now);
+        assert!(pacer.phase_slips >= 1);
+    }
+
+    #[test]
+    fn predicted_draw_ms_respects_floor_and_cap() {
+        // Default or low samples must stay within [1.5, 12.0].
+        note_composite_ms(0.2);
+        let pred = predicted_draw_ms();
+        assert!((1.5..=12.0).contains(&pred), "pred={pred}");
+    }
+
+    #[test]
+    fn compute_swap_lead_scales_across_refresh_rates() {
+        // 60 Hz (16.67ms) -> capped at 3.5 ms
+        assert_eq!(compute_swap_lead_ns(16_666_667), 3_500_000);
+        // 75 Hz (13.33ms) -> 3.5 ms
+        assert_eq!(compute_swap_lead_ns(13_333_333), 3_500_000);
+        // 90 Hz (11.11ms) -> 3.5 ms
+        assert_eq!(compute_swap_lead_ns(11_111_111), 3_500_000);
+        // 120 Hz (8.33ms) -> 1/3 of 8.33ms ≈ 2.78 ms
+        assert_eq!(compute_swap_lead_ns(8_333_333), 8_333_333 / 3);
+        // 144 Hz (6.94ms) -> 1/3 of 6.94ms ≈ 2.31 ms
+        assert_eq!(compute_swap_lead_ns(6_944_444), 6_944_444 / 3);
+        // 240 Hz (4.17ms) -> 1/3 of 4.17ms ≈ 1.39 ms
+        assert_eq!(compute_swap_lead_ns(4_166_667), 4_166_667 / 3);
+    }
+
+    #[test]
+    fn post_swap_overlay_min_budget_scales_across_refresh_rates() {
+        assert!((compute_post_swap_overlay_min_budget_ms(60_000) - 4.0).abs() < 0.01);
+        assert!((compute_post_swap_overlay_min_budget_ms(75_000) - (13.333_333 * 0.25)).abs() < 0.01);
+        assert!((compute_post_swap_overlay_min_budget_ms(120_000) - (8.333_333 * 0.25)).abs() < 0.01);
+        assert!((compute_post_swap_overlay_min_budget_ms(144_000) - (6.944_444 * 0.25)).abs() < 0.01);
+    }
+
+    #[test]
+    fn pll_converges_five_ms_offset_within_forty_frames() {
+        let period_ns = 16_666_667u64;
+        let mut pacer = SoftFifoPacer::new(period_ns);
+        let base_vblank = 1_000_000_000u64;
+        // Seed pacer 5 ms late relative to hardware vblank.
+        pacer.next_deadline_ns = base_vblank + 5_000_000;
+        for i in 1..=40u64 {
+            let vblank = base_vblank + i * period_ns;
+            pacer.next_deadline_ns += period_ns;
+            pacer.apply_presented(vblank, period_ns);
+        }
+        assert!(
+            pacer.last_phase_err_ns.abs() < 200_000,
+            "expected <0.2ms residual error, got {}ns",
+            pacer.last_phase_err_ns
+        );
+    }
+
+    #[test]
+    fn jit_estimator_delays_fast_game_and_disables_for_heavy_or_vrr() {
+        let period_ns = 16_666_667u64;
+        let mut est = JitFrameDoneEstimator::new();
+        let mut t = 1_000_000_000u64;
+        for _ in 0..8 {
+            est.note_frame_done_sent(t);
+            est.note_commit_ready(t + 4_000_000, period_ns);
+            t += period_ns;
+        }
+        let next_comp = t + 13_000_000;
+        let rel = est.compute_release_ns(t, Some(next_comp), period_ns, true);
+        let delay_ns = rel - t;
+        assert!(
+            (5_000_000..=10_000_000).contains(&delay_ns),
+            "expected ~6-7ms JIT delay for 4ms game, got {}ns",
+            delay_ns
+        );
+
+        // VRR / UiIdle -> immediate (delay == 0)
+        assert_eq!(est.compute_release_ns(t, Some(next_comp), period_ns, false), t);
+
+        // Missed vblank triggers immediate backoff for 8 frames.
+        est.note_vblank_miss();
+        for _ in 0..8 {
+            assert_eq!(est.compute_release_ns(t, Some(next_comp), period_ns, true), t);
+        }
+        // Recovers after backoff expires.
+        assert!(est.compute_release_ns(t, Some(next_comp), period_ns, true) > t);
+
+        // Heavy game (14ms render @ 16.67ms period) -> delay == 0
+        let mut heavy = JitFrameDoneEstimator::new();
+        for _ in 0..8 {
+            heavy.note_frame_done_sent(t);
+            heavy.note_commit_ready(t + 14_000_000, period_ns);
+            t += period_ns;
+        }
+        assert_eq!(
+            heavy.compute_release_ns(t, Some(t + 13_000_000), period_ns, true),
+            t
+        );
+
+        // Mailbox / uncapped bursts (>= 2 commits per FrameDone or <1ms in-flight) -> delay == 0
+        let mut mailbox = JitFrameDoneEstimator::new();
+        mailbox.note_frame_done_sent(t);
+        mailbox.note_commit_ready(t + 400_000, period_ns); // <1ms in-flight ignored
+        assert_eq!(mailbox.samples_ns.len(), 0);
+        mailbox.note_commit_ready(t + 3_000_000, period_ns); // 2nd commit marks mailbox
+        assert!(mailbox.mailbox_free_running);
+        assert_eq!(
+            mailbox.compute_release_ns(t, Some(t + 13_000_000), period_ns, true),
+            t
+        );
     }
 }

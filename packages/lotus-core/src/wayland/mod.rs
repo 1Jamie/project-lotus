@@ -1,6 +1,7 @@
 //! Embedded nested Wayland sub-compositor for Lotus (nest).
 
 pub mod dmabuf;
+pub mod input_pipe;
 pub mod presentation_handoff;
 pub mod server;
 pub mod vsync_latch;
@@ -16,6 +17,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex as ParkingMutex;
 use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::ping::{make_ping, Ping, PingSource};
 use smithay::reexports::calloop::{EventLoop, Interest, Mode};
 use smithay::reexports::wayland_server::ListeningSocket;
 use smithay::reexports::wayland_server::Display;
@@ -26,9 +28,16 @@ pub use server::{LotusWaylandState, NestedCursor, WaylandEvent};
 
 pub enum WaylandCommand {
     FrameDone { timestamp_ms: u32 },
+    /// Just-in-Time FrameDone released at `release_at_ns` (CLOCK_MONOTONIC).
+    ScheduleFrameDone { release_at_ns: u64 },
     ReleasePreviousBuffer,
     /// Locked vsync: `seq` is on screen. Release client buffers strictly older than it.
     FramePresented { surface_id: u32, seq: u64 },
+    /// Sample fence has retired. Release pins strictly older than the frame
+    /// on screen so the client swapchain is not stuck across a missed flip.
+    ReleaseRetiredHolds,
+    /// Present queue skipped these commits. Free them unless they are on screen.
+    ReleaseSkipped { surface_id: u32, seqs: Vec<u64> },
     Resize { width: u32, height: u32 },
     /// Update nested wl_output Mode.refresh (millihertz) to match host monitor.
     SetOutputRefresh { millihertz: u32 },
@@ -37,8 +46,14 @@ pub enum WaylandCommand {
     KeyboardKey { keycode: u32, pressed: bool },
     PointerMotion { x: f64, y: f64 },
     PointerMotionForPane { pane_id: String, x: f64, y: f64 },
-    /// Raw relative deltas (mouse lock / FPS aiming). Forwarded via wp_relative_pointer.
-    PointerRelativeMotion { dx: f64, dy: f64 },
+    /// Atomic relative delta + mouse button event from evdev (flick-then-click order).
+    PointerButtonWithDelta {
+        dx: f64,
+        dy: f64,
+        button: u32,
+        pressed: bool,
+        timestamp_ns: u64,
+    },
     PointerButton { button: u32, pressed: bool },
     PointerButtonForPane {
         pane_id: String,
@@ -71,6 +86,8 @@ pub enum WaylandCommand {
         keycode: u32,
         pressed: bool,
     },
+    /// UTF-8 from the host text-input-v3 commit, injected as key taps.
+    TextForPane { pane_id: String, text: String },
     SetFocusSurface { surface_id: u32 },
     /// Keyboard focus via `surface_for_pane` (same target as pointer).
     FocusKeyboardPane { pane_id: String },
@@ -78,12 +95,14 @@ pub enum WaylandCommand {
     ClearKeyboardFocus,
     /// Drop pointer focus so overlay clients get wl_pointer.leave (Electron blur).
     ClearPointerFocus,
-    /// Restore pointer focus on the primary game without forcing constraints.
-    ReseatPrimaryPointerFocus,
+    /// Re-arm the primary lock after keyboard focus is back on the game.
+    ReactivatePrimaryPointerConstraints,
     /// xdg_toplevel Activated / X11 set_activated for a pane's surfaces.
     SetPaneActivated { pane_id: String, activated: bool },
     /// Host atrium game-mode flag — nested clients must not steal Activated while true.
     SetHostGameMode { enabled: bool },
+    /// Dismiss grabbed popups on all panes except `keep_pane_id`.
+    DismissPopupsExcept { keep_pane_id: Option<String> },
     AddPaneListener { pane_id: String, socket: ListeningSocket },
     Shutdown,
 }
@@ -104,6 +123,20 @@ pub struct PaneRegistration {
     pub surface_id: Arc<AtomicU32>,
     pub active_surface_id: Arc<AtomicU32>,
     pub shm_texture: Arc<ParkingMutex<Option<glow::Texture>>>,
+}
+
+/// Live texture slot for an `xdg_popup` layered above its owning pane.
+pub struct ExternalPopupSlot {
+    pub surface_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub texture: Option<glow::Texture>,
+    pub egl_image: usize,
+    pub target: u32,
+    pub is_external_oes: bool,
+    pub width: u32,
+    pub height: u32,
+    pub y_inverted: bool,
 }
 
 /// Mailbox slot holding the latest committed game frame.
@@ -139,6 +172,11 @@ pub struct ExternalSurfaceSlot {
     /// Commits imported since the last host swap (rolling coalesce ratio).
     pub ingest_since_present: u32,
     pub last_commits_per_swap: f32,
+    /// When `Some((out_w, out_h))`, the surface is a splash / override-redirect
+    /// window and should render centered inside the virtual output rather than stretched.
+    pub center_in_output: Option<(u32, u32)>,
+    /// Active `xdg_popup` child textures rendered above this pane.
+    pub popups: Vec<ExternalPopupSlot>,
 }
 
 impl Default for ExternalSurfaceSlot {
@@ -167,6 +205,194 @@ impl Default for ExternalSurfaceSlot {
             present_counter: 0,
             ingest_since_present: 0,
             last_commits_per_swap: 0.0,
+            center_in_output: None,
+            popups: Vec::new(),
+        }
+    }
+}
+
+/// Grace window after the primary child process group exits with zero managed
+/// base surfaces before tearing down the host window.
+pub const PRIMARY_EXIT_GRACE_MS: u64 = 1500;
+
+/// Compute `(x, y, w, h)` centered inside a virtual output of `output_w × output_h`,
+/// clamping `win_w`/`win_h` to `1..=output`.
+pub fn centered_rect_in_output(output_w: u32, output_h: u32, win_w: u32, win_h: u32) -> (i32, i32, u32, u32) {
+    let ow = output_w.max(1);
+    let oh = output_h.max(1);
+    let cw = win_w.max(1).min(ow);
+    let ch = win_h.max(1).min(oh);
+    let x = ((ow - cw) / 2) as i32;
+    let y = ((oh - ch) / 2) as i32;
+    (x, y, cw, ch)
+}
+
+/// Shared primary lifecycle state coordinating the child process-group reaper,
+/// the nested Wayland server loop, and `pump_frames`.
+#[derive(Clone)]
+pub struct PrimaryExitTracker {
+    window_id: String,
+    panes: Arc<ParkingMutex<Vec<PaneRegistration>>>,
+    surface_to_pane: Arc<ParkingMutex<std::collections::HashMap<u32, String>>>,
+    splash_or_override_surfaces: Arc<ParkingMutex<std::collections::HashSet<u32>>>,
+    primary_ever_presented: Arc<AtomicBool>,
+    primary_group_alive: Arc<AtomicBool>,
+    primary_empty_since: Arc<ParkingMutex<Option<std::time::Instant>>>,
+    primary_exit_requested: Arc<AtomicBool>,
+}
+
+impl PrimaryExitTracker {
+    fn new(
+        window_id: String,
+        panes: Arc<ParkingMutex<Vec<PaneRegistration>>>,
+        surface_to_pane: Arc<ParkingMutex<std::collections::HashMap<u32, String>>>,
+        splash_or_override_surfaces: Arc<ParkingMutex<std::collections::HashSet<u32>>>,
+    ) -> Self {
+        Self {
+            window_id,
+            panes,
+            surface_to_pane,
+            splash_or_override_surfaces,
+            primary_ever_presented: Arc::new(AtomicBool::new(false)),
+            primary_group_alive: Arc::new(AtomicBool::new(false)),
+            primary_empty_since: Arc::new(ParkingMutex::new(None)),
+            primary_exit_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_primary_group_alive(&self, alive: bool) {
+        self.primary_group_alive.store(alive, Ordering::SeqCst);
+        if alive {
+            *self.primary_empty_since.lock() = None;
+        }
+    }
+
+    pub fn is_primary_group_alive(&self) -> bool {
+        self.primary_group_alive.load(Ordering::SeqCst)
+    }
+
+    pub fn primary_ever_presented(&self) -> bool {
+        self.primary_ever_presented.load(Ordering::SeqCst)
+    }
+
+    pub fn note_primary_presented(&self) {
+        self.primary_ever_presented.store(true, Ordering::SeqCst);
+        *self.primary_empty_since.lock() = None;
+    }
+
+    pub fn primary_pane_id(&self) -> Option<String> {
+        self.panes
+            .lock()
+            .iter()
+            .find(|p| p.is_primary)
+            .map(|p| p.pane_id.clone())
+    }
+
+    /// Count active surfaces on the primary pane that are managed top-levels
+    /// (excluding override-redirect / splash surfaces).
+    pub fn count_managed_primary_surfaces(&self) -> usize {
+        let Some(primary_id) = self.primary_pane_id() else {
+            return 0;
+        };
+        let s2p = self.surface_to_pane.lock();
+        let splash = self.splash_or_override_surfaces.lock();
+        s2p.iter()
+            .filter(|(sid, pid)| pid.as_str() == primary_id && !splash.contains(sid))
+            .count()
+    }
+
+    pub fn on_surface_closed(&self, pane_id: &str, surface_id: u32) {
+        self.on_surface_closed_at(pane_id, surface_id, std::time::Instant::now());
+    }
+
+    pub fn on_surface_closed_at(&self, pane_id: &str, surface_id: u32, now: std::time::Instant) {
+        let mut was_active = false;
+        {
+            let mut s2p = self.surface_to_pane.lock();
+            s2p.remove(&surface_id);
+        }
+        let was_splash = self.splash_or_override_surfaces.lock().remove(&surface_id);
+        {
+            let panes = self.panes.lock();
+            if let Some(p) = panes.iter().find(|p| p.pane_id == pane_id) {
+                if p.surface_id.load(Ordering::SeqCst) == surface_id {
+                    p.surface_id.store(u32::MAX, Ordering::SeqCst);
+                }
+                if p.active_surface_id.load(Ordering::SeqCst) == surface_id {
+                    p.active_surface_id.store(u32::MAX, Ordering::SeqCst);
+                    was_active = true;
+                }
+            }
+        }
+
+        let Some(primary_id) = self.primary_pane_id() else {
+            return;
+        };
+        if pane_id != primary_id || was_splash {
+            return;
+        }
+        if !self.primary_ever_presented.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.primary_group_alive.load(Ordering::SeqCst) {
+            return;
+        }
+        let remaining = self.count_managed_primary_surfaces();
+        if (was_active || remaining == 0) && remaining == 0 {
+            let mut empty = self.primary_empty_since.lock();
+            if empty.is_none() {
+                info!(
+                    "[lotus-nest] primary managed windows gone (active={}, remaining={}) — arming {}ms exit grace",
+                    was_active, remaining, PRIMARY_EXIT_GRACE_MS
+                );
+                *empty = Some(now);
+            }
+        }
+    }
+
+    pub fn should_exit_after_grace(
+        &self,
+        now: std::time::Instant,
+        grace: Duration,
+    ) -> bool {
+        if self.primary_exit_requested.load(Ordering::SeqCst) {
+            return false;
+        }
+        if !self.primary_ever_presented.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.primary_group_alive.load(Ordering::SeqCst)
+            || self.count_managed_primary_surfaces() > 0
+        {
+            *self.primary_empty_since.lock() = None;
+            return false;
+        }
+        let mut empty = self.primary_empty_since.lock();
+        match *empty {
+            Some(since) => now.saturating_duration_since(since) >= grace,
+            None => {
+                *empty = Some(now);
+                false
+            }
+        }
+    }
+
+    pub fn request_exit(&self) {
+        if self
+            .primary_exit_requested
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        info!(
+            "[lotus-nest] primary game gone — closing atrium window '{}'",
+            self.window_id
+        );
+        if let Some(proxy) = crate::app::EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(crate::app::EngineCommand::CloseWindow(
+                self.window_id.clone(),
+            ));
         }
     }
 }
@@ -195,23 +421,23 @@ pub struct LotusWaylandServer {
     pub x11_display: Arc<AtomicU32>,
     pub event_receiver: Receiver<WaylandEvent>,
     pub command_sender: Sender<WaylandCommand>,
+    command_ping: Ping,
+    relative_acc: Arc<input_pipe::SharedRelativeAccumulator>,
     pub importer: EglDmaBufImporter,
     pub slot: Arc<ParkingMutex<ExternalSurfaceSlot>>,
     pub shm_texture: Option<glow::Texture>,
     pub panes: Arc<ParkingMutex<Vec<PaneRegistration>>>,
     pub surface_to_pane: Arc<ParkingMutex<std::collections::HashMap<u32, String>>>,
-    /// True once we have presented a real primary/game frame (not just Steam helpers).
-    primary_ever_presented: Arc<AtomicBool>,
-    /// When primary surfaces last went empty after a real present (debounce exit).
-    primary_empty_since: ParkingMutex<Option<std::time::Instant>>,
-    /// CloseWindow already queued for primary-game-gone.
-    primary_exit_requested: Arc<AtomicBool>,
+    splash_or_override_surfaces: Arc<ParkingMutex<std::collections::HashSet<u32>>>,
+    exit_tracker: PrimaryExitTracker,
     thread_handle: Option<thread::JoinHandle<()>>,
     pub presentation_handoff: presentation_handoff::SharedPresentationHandoff,
     /// Locked-vsync commits not yet handed to a present, oldest first.
     vsync_latches: std::collections::HashMap<u32, vsync_latch::VsyncFrameLatch<QueuedFrame>>,
     /// Seqs imported into a GL texture this pump, released only after swap.
     awaiting_present: Vec<(u32, u64)>,
+    /// Active `xdg_popup` surface_id -> owning `pane_id`.
+    popup_panes: std::collections::HashMap<u32, String>,
 }
 
 /// Gamescope-style nested render size. Defaults 1920×1080; override with
@@ -242,7 +468,7 @@ fn pane_wayland_socket_name(pane_id: &str, is_primary: bool) -> String {
 impl Drop for LotusWaylandServer {
     fn drop(&mut self) {
         info!("[lotus-nest] tearing down nested Wayland session");
-        let _ = self.command_sender.send(WaylandCommand::Shutdown);
+        self.send_command(WaylandCommand::Shutdown);
         if let Some(handle) = self.thread_handle.take() {
             // Xwayland/clients should exit once the socket closes; don't hang forever.
             let (tx, rx) = std::sync::mpsc::channel();
@@ -280,22 +506,90 @@ impl Drop for LotusWaylandServer {
     }
 }
 
-/// Apply coalesced absolute + relative pointer cmds. Absolute uses the latest sample;
-/// relative sums deltas so aim distance is preserved across a drain batch.
+#[inline]
+fn monotonic_ms() -> u32 {
+    (crate::pacing::clock_monotonic_ns() / 1_000_000) as u32
+}
+
+fn emit_relative_delta(
+    state: &mut server::LotusWaylandState,
+    carry: &mut input_pipe::WlFixedCarry,
+    dx: f64,
+    dy: f64,
+    utime_us: u64,
+) {
+    let Some((qx, qy)) = carry.quantize(dx, dy) else {
+        return;
+    };
+    if let Some(pointer) = state.seat.get_pointer() {
+        // Prefer last pointer focus (enter target) over keyboard-sticky focused_surface.
+        let focus = state
+            .last_pointer_focus
+            .clone()
+            .or_else(|| state.focused_surface.clone())
+            .map(|s| (s, (0.0, 0.0).into()));
+        pointer.relative_motion(
+            state,
+            focus,
+            &smithay::input::pointer::RelativeMotionEvent {
+                delta: (qx, qy).into(),
+                delta_unaccel: (qx, qy).into(),
+                utime: utime_us,
+            },
+        );
+        pointer.frame(state);
+    }
+}
+
+fn drain_atomic_relative(
+    state: &mut server::LotusWaylandState,
+    acc: &input_pipe::SharedRelativeAccumulator,
+    carry: &mut input_pipe::WlFixedCarry,
+    before_frame_done: bool,
+) {
+    let Some(d) = acc.drain() else {
+        return;
+    };
+    let now_ns = crate::pacing::clock_monotonic_ns();
+    let age_ns = if d.last_input_ns > 0 {
+        Some(now_ns.saturating_sub(d.last_input_ns))
+    } else {
+        None
+    };
+    emit_relative_delta(state, carry, d.dx, d.dy, d.last_input_ns / 1_000);
+    crate::pacing::note_input_drain(
+        d.samples,
+        age_ns,
+        before_frame_done,
+        crate::pacing::last_jit_delay_ns(),
+    );
+}
+
+fn fire_frame_done(
+    state: &mut server::LotusWaylandState,
+    acc: &input_pipe::SharedRelativeAccumulator,
+    carry: &mut input_pipe::WlFixedCarry,
+    last_host_frame_done: &mut std::time::Instant,
+) {
+    // Always flush newest accumulated hardware deltas in the same write as FrameDone.
+    drain_atomic_relative(state, acc, carry, true);
+    let now_ns = crate::pacing::clock_monotonic_ns();
+    let now_ms = (now_ns / 1_000_000) as u32;
+    state.send_frame_callbacks(now_ms);
+    state.send_presentation_feedback(now_ms);
+    crate::pacing::note_frame_done_sent(now_ns);
+    *last_host_frame_done = std::time::Instant::now();
+}
+
+/// Apply coalesced absolute pointer motion.
 fn flush_coalesced_pointer(
     state: &mut server::LotusWaylandState,
     pending_motion_global: &mut Option<(f64, f64)>,
     pending_motion_pane: &mut Option<(String, f64, f64)>,
-    pending_rel_dx: &mut f64,
-    pending_rel_dy: &mut f64,
 ) {
     if let Some((x, y)) = pending_motion_global.take() {
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-        let now_ms = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            & 0xFFFFFFFF) as u32;
+        let now_ms = monotonic_ms();
         // Stamp before motion — cursor_image must not re-enter PointerHandle.
         state.last_pointer_focus = state.focused_surface.clone();
         if let Some(pointer) = state.seat.get_pointer() {
@@ -319,33 +613,6 @@ fn flush_coalesced_pointer(
     if let Some((pane_id, x, y)) = pending_motion_pane.take() {
         state.dispatch_pointer_motion_to_pane(&pane_id, x, y);
     }
-    if *pending_rel_dx != 0.0 || *pending_rel_dy != 0.0 {
-        let dx = std::mem::take(pending_rel_dx);
-        let dy = std::mem::take(pending_rel_dy);
-        let now_us = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros()
-            & 0xFFFFFFFFFFFFFFFF) as u64;
-        if let Some(pointer) = state.seat.get_pointer() {
-            // Prefer last pointer focus (enter target) over keyboard-sticky focused_surface.
-            let focus = state
-                .last_pointer_focus
-                .clone()
-                .or_else(|| state.focused_surface.clone())
-                .map(|s| (s, (0.0, 0.0).into()));
-            pointer.relative_motion(
-                state,
-                focus,
-                &smithay::input::pointer::RelativeMotionEvent {
-                    delta: (dx, dy).into(),
-                    delta_unaccel: (dx, dy).into(),
-                    utime: now_us,
-                },
-            );
-            pointer.frame(state);
-        }
-    }
 }
 
 impl LotusWaylandServer {
@@ -362,6 +629,8 @@ impl LotusWaylandServer {
     ) -> Result<Self, String> {
         let (event_tx, event_rx) = unbounded::<WaylandEvent>();
         let (cmd_tx, cmd_rx) = unbounded::<WaylandCommand>();
+        let (cmd_ping, cmd_ping_source) = make_ping()
+            .map_err(|e| format!("Failed to create Wayland command ping: {}", e))?;
         let output_size = (target_width.max(1), target_height.max(1));
         let refresh_rate_millihertz = refresh_rate_millihertz.max(1);
         info!(
@@ -417,9 +686,21 @@ impl LotusWaylandServer {
         let panes_thread = panes.clone();
         let surface_to_pane = Arc::new(ParkingMutex::new(std::collections::HashMap::new()));
         let surface_to_pane_thread = surface_to_pane.clone();
+        let splash_or_override_surfaces =
+            Arc::new(ParkingMutex::new(std::collections::HashSet::new()));
+        let splash_thread = splash_or_override_surfaces.clone();
+        let exit_tracker = PrimaryExitTracker::new(
+            window_id.clone(),
+            panes.clone(),
+            surface_to_pane.clone(),
+            splash_or_override_surfaces.clone(),
+        );
+        let exit_tracker_thread = exit_tracker.clone();
         let presentation_handoff = Arc::new(presentation_handoff::PresentationHandoff::default());
         presentation_handoff.set_policy(crate::pacing::resolve_pacing_policy());
         let presentation_handoff_thread = presentation_handoff.clone();
+        let relative_acc = Arc::new(input_pipe::SharedRelativeAccumulator::new());
+        let relative_acc_thread = relative_acc.clone();
 
         info!("[lotus-nest] nested Wayland listening on {:?} (WAYLAND_DISPLAY={})", socket_path, socket_name);
 
@@ -432,11 +713,15 @@ impl LotusWaylandServer {
                     socket,
                     event_tx,
                     cmd_rx,
+                    cmd_ping_source,
+                    relative_acc_thread,
                     x11_display_thread,
                     output_size,
                     refresh_rate_millihertz,
                     panes_thread,
                     surface_to_pane_thread,
+                    splash_thread,
+                    exit_tracker_thread,
                     presentation_handoff_thread,
                 );
             })
@@ -452,19 +737,38 @@ impl LotusWaylandServer {
             x11_display,
             event_receiver: event_rx,
             command_sender: cmd_tx,
+            command_ping: cmd_ping,
+            relative_acc,
             importer,
             slot,
             shm_texture: None,
             panes,
             surface_to_pane,
-            primary_ever_presented: Arc::new(AtomicBool::new(false)),
-            primary_empty_since: ParkingMutex::new(None),
-            primary_exit_requested: Arc::new(AtomicBool::new(false)),
+            splash_or_override_surfaces,
+            exit_tracker,
             thread_handle: Some(thread_handle),
             presentation_handoff,
             vsync_latches: std::collections::HashMap::new(),
             awaiting_present: Vec::new(),
+            popup_panes: std::collections::HashMap::new(),
         })
+    }
+
+    pub fn input_handle(&self) -> input_pipe::WaylandInputHandle {
+        input_pipe::WaylandInputHandle::new(
+            self.command_sender.clone(),
+            self.command_ping.clone(),
+            self.relative_acc.clone(),
+        )
+    }
+
+    pub fn exit_tracker(&self) -> PrimaryExitTracker {
+        self.exit_tracker.clone()
+    }
+
+    fn send_command(&self, cmd: WaylandCommand) {
+        let _ = self.command_sender.send(cmd);
+        self.command_ping.ping();
     }
 
     pub fn set_pacing_policy(&self, policy: crate::pacing::PacingPolicy) {
@@ -476,11 +780,15 @@ impl LotusWaylandServer {
         socket: ListeningSocket,
         event_sender: Sender<WaylandEvent>,
         cmd_receiver: Receiver<WaylandCommand>,
+        cmd_ping_source: PingSource,
+        relative_acc: Arc<input_pipe::SharedRelativeAccumulator>,
         x11_display: Arc<AtomicU32>,
         target_size: (u32, u32),
         refresh_rate_millihertz: u32,
         pane_registrations: Arc<ParkingMutex<Vec<PaneRegistration>>>,
         surface_to_pane: Arc<ParkingMutex<std::collections::HashMap<u32, String>>>,
+        splash_or_override_surfaces: Arc<ParkingMutex<std::collections::HashSet<u32>>>,
+        exit_tracker: PrimaryExitTracker,
         presentation_handoff: presentation_handoff::SharedPresentationHandoff,
     ) {
         // Init smithay's SHM drop thread *before* Proton/Discord exhaust the Game Mode
@@ -500,12 +808,31 @@ impl LotusWaylandServer {
             refresh_rate_millihertz,
             pane_registrations,
             surface_to_pane,
+            splash_or_override_surfaces,
         );
 
         let mut event_loop: EventLoop<LotusWaylandState> = EventLoop::try_new()
             .expect("Failed to create calloop EventLoop");
 
         let loop_handle = event_loop.handle();
+
+        // Wake epoll immediately when the host queues a WaylandCommand.
+        loop_handle
+            .insert_source(cmd_ping_source, |_, _, _| {})
+            .expect("Failed to insert command ping into event loop");
+
+        // Wake epoll immediately when any Wayland client writes to the display socket.
+        let display_fd = display.backend().poll_fd().as_raw_fd();
+        let display_source = Generic::new(
+            unsafe { smithay::reexports::calloop::generic::FdWrapper::new(display_fd) },
+            Interest::READ,
+            Mode::Level,
+        );
+        loop_handle
+            .insert_source(display_source, |_event, _fd, _state| {
+                Ok(smithay::reexports::calloop::PostAction::Continue)
+            })
+            .expect("Failed to insert Wayland display fd into event loop");
 
         // 1. Register incoming Wayland connection listener
         let raw_socket_fd = socket.as_raw_fd();
@@ -592,18 +919,18 @@ impl LotusWaylandServer {
         // watchdog (below) covers gamescope suppressing exposes so Xwayland does
         // not deadlock waiting forever for wl_callback.done.
         let mut last_host_frame_done = std::time::Instant::now();
+        let mut wl_carry = input_pipe::WlFixedCarry::new();
+        let mut pending_frame_done_at_ns: Option<u64> = None;
 
         loop {
             // VRR mailbox must not inherit locked-vsync buffer pins.
             state.relax_vsync_pins_for_mailbox();
-            // Coalesce pointer motion across a drain batch so a 1kHz mouse cannot
-            // backlog the unbounded cmd channel (jello / delayed FrameDone).
-            let mut pending_rel_dx = 0.0f64;
-            let mut pending_rel_dy = 0.0f64;
+            // Coalesce absolute pointer motion across a drain batch; relative deltas
+            // accumulate lock-free in `relative_acc`.
             let mut pending_motion_pane: Option<(String, f64, f64)> = None;
             let mut pending_motion_global: Option<(f64, f64)> = None;
 
-            // Process incoming commands from the host compositor thread
+            // Process incoming commands from the host compositor / input threads
             while let Ok(cmd) = cmd_receiver.try_recv() {
                 match cmd {
                     WaylandCommand::PointerMotion { x, y } => {
@@ -614,18 +941,11 @@ impl LotusWaylandServer {
                         pending_motion_pane = Some((pane_id, x, y));
                         continue;
                     }
-                    WaylandCommand::PointerRelativeMotion { dx, dy } => {
-                        pending_rel_dx += dx;
-                        pending_rel_dy += dy;
-                        continue;
-                    }
                     other => {
                         flush_coalesced_pointer(
                             &mut state,
                             &mut pending_motion_global,
                             &mut pending_motion_pane,
-                            &mut pending_rel_dx,
-                            &mut pending_rel_dy,
                         );
                         match other {
                     // Host queues FramePresented before FrameDone on an advancing
@@ -636,10 +956,34 @@ impl LotusWaylandServer {
                     WaylandCommand::FramePresented { surface_id, seq } => {
                         state.release_presented_buffer(surface_id, seq);
                     }
-                    WaylandCommand::FrameDone { timestamp_ms } => {
-                        state.send_frame_callbacks(timestamp_ms);
-                        state.send_presentation_feedback(timestamp_ms);
-                        last_host_frame_done = std::time::Instant::now();
+                    WaylandCommand::ReleaseRetiredHolds => {
+                        state.release_retired_holds();
+                    }
+                    WaylandCommand::ReleaseSkipped { surface_id, seqs } => {
+                        state.release_skipped_holds(surface_id, &seqs);
+                    }
+                    WaylandCommand::FrameDone { timestamp_ms: _ } => {
+                        pending_frame_done_at_ns = None;
+                        fire_frame_done(
+                            &mut state,
+                            &relative_acc,
+                            &mut wl_carry,
+                            &mut last_host_frame_done,
+                        );
+                    }
+                    WaylandCommand::ScheduleFrameDone { release_at_ns } => {
+                        let now_ns = crate::pacing::clock_monotonic_ns();
+                        if release_at_ns <= now_ns {
+                            pending_frame_done_at_ns = None;
+                            fire_frame_done(
+                                &mut state,
+                                &relative_acc,
+                                &mut wl_carry,
+                                &mut last_host_frame_done,
+                            );
+                        } else {
+                            pending_frame_done_at_ns = Some(release_at_ns);
+                        }
                     }
                     WaylandCommand::ReleasePreviousBuffer => {
                         state.previous_dmabuf = None;
@@ -678,37 +1022,47 @@ impl LotusWaylandServer {
                         state.set_pane_visible(&pane_id, visible);
                     }
                     WaylandCommand::SetHostGameMode { enabled } => {
+                        if !enabled {
+                            wl_carry.reset();
+                            relative_acc.clear();
+                        }
                         state.host_game_mode = enabled;
-                        let overlay_ids: Vec<String> = {
+                        let (primary_id, overlay_ids) = {
                             let panes = state.pane_registrations.lock();
-                            panes
+                            let primary = panes
+                                .iter()
+                                .find(|p| p.is_primary)
+                                .map(|p| p.pane_id.clone());
+                            let overlays: Vec<String> = panes
                                 .iter()
                                 .filter(|p| !p.is_primary)
                                 .map(|p| p.pane_id.clone())
-                                .collect()
+                                .collect();
+                            (primary, overlays)
                         };
-                        if !enabled && state.last_emitted_pointer_lock {
-                            state.restore_pointer_lock = true;
-                        }
                         if enabled {
                             // Deactivate overlays so Discord emits session-bus Notify.
-                            // Game nest seat stays independent — only plugins lose Activated.
                             for id in &overlay_ids {
                                 state.set_pane_activated(id, false);
                             }
                             state.clear_keyboard_focus();
-                            // Affirm primary pointer (may already be seated from overlay).
+                            if let Some(ref gid) = primary_id {
+                                state.set_pane_activated(gid, true);
+                            }
                             state.reactivate_primary_pointer_constraints();
                         } else {
-                            // Leaving game mode: clear Suspended so Chromium can paint again.
-                            // App activates visible overlays; we only unstick Suspended here.
-                            // Do NOT clear primary pointer focus or deactivate game constraints —
-                            // the game keeps its own live seat so cursor/lock shoes stay in sync
-                            // while the host wears overlay shoes.
+                            // Leaving game mode: clear Suspended so Chromium can paint again,
+                            // and honestly unfocus/deactivate the primary game pane.
                             for id in &overlay_ids {
                                 state.unsuspend_pane(id);
                             }
-                            state.reseat_primary_pointer_focus();
+                            state.deactivate_primary_pointer_constraints();
+                            state.clear_pointer_focus();
+                            state.clear_keyboard_focus();
+                            if let Some(ref gid) = primary_id {
+                                state.set_pane_activated(gid, false);
+                            }
+                            state.emit_pointer_lock(false);
                         }
                     }
                     WaylandCommand::AddPaneListener { pane_id, socket } => {
@@ -735,11 +1089,9 @@ impl LotusWaylandServer {
                         });
                     }
                     WaylandCommand::KeyboardKey { keycode, pressed } => {
+                        drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
                         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                        let now_ms = (std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() & 0xFFFFFFFF) as u32;
+                        let now_ms = monotonic_ms();
                         if let Some(keyboard) = state.seat.get_keyboard() {
                             let xkb_keycode = smithay::input::keyboard::Keycode::new(keycode);
                             let key_state = if pressed {
@@ -757,12 +1109,49 @@ impl LotusWaylandServer {
                             );
                         }
                     }
-                    WaylandCommand::PointerButton { button, pressed } => {
+                    WaylandCommand::PointerButtonWithDelta {
+                        dx,
+                        dy,
+                        button,
+                        pressed,
+                        timestamp_ns,
+                    } => {
+                        if dx != 0.0 || dy != 0.0 {
+                            emit_relative_delta(
+                                &mut state,
+                                &mut wl_carry,
+                                dx,
+                                dy,
+                                timestamp_ns / 1_000,
+                            );
+                        }
                         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                        let now_ms = (std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() & 0xFFFFFFFF) as u32;
+                        let now_ms = if timestamp_ns > 0 {
+                            (timestamp_ns / 1_000_000) as u32
+                        } else {
+                            monotonic_ms()
+                        };
+                        if let Some(pointer) = state.seat.get_pointer() {
+                            pointer.button(
+                                &mut state,
+                                &smithay::input::pointer::ButtonEvent {
+                                    serial,
+                                    time: now_ms,
+                                    button,
+                                    state: if pressed {
+                                        smithay::backend::input::ButtonState::Pressed
+                                    } else {
+                                        smithay::backend::input::ButtonState::Released
+                                    },
+                                },
+                            );
+                            pointer.frame(&mut state);
+                        }
+                    }
+                    WaylandCommand::PointerButton { button, pressed } => {
+                        drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
+                        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                        let now_ms = monotonic_ms();
                         if let Some(pointer) = state.seat.get_pointer() {
                             pointer.button(
                                 &mut state,
@@ -787,6 +1176,7 @@ impl LotusWaylandServer {
                         button,
                         pressed,
                     } => {
+                        drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
                         state.dispatch_pointer_button_to_pane(&pane_id, x, y, button, pressed);
                     }
                     WaylandCommand::PointerAxis {
@@ -796,10 +1186,8 @@ impl LotusWaylandServer {
                         v120_vertical,
                         wheel,
                     } => {
-                        let now_ms = (std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() & 0xFFFFFFFF) as u32;
+                        drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
+                        let now_ms = monotonic_ms();
                         if let Some(pointer) = state.seat.get_pointer() {
                             let source = if wheel {
                                 smithay::backend::input::AxisSource::Wheel
@@ -840,6 +1228,7 @@ impl LotusWaylandServer {
                         v120_vertical,
                         wheel,
                     } => {
+                        drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
                         state.dispatch_pointer_axis_to_pane(
                             &pane_id,
                             x,
@@ -856,7 +1245,11 @@ impl LotusWaylandServer {
                         keycode,
                         pressed,
                     } => {
+                        drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
                         state.dispatch_keyboard_to_pane(&pane_id, keycode, pressed);
+                    }
+                    WaylandCommand::TextForPane { pane_id, text } => {
+                        state.dispatch_text_to_pane(&pane_id, &text);
                     }
                     WaylandCommand::SetFocusSurface { surface_id } => {
                         if let Some(surf) = state.known_surfaces.get(&surface_id) {
@@ -870,13 +1263,18 @@ impl LotusWaylandServer {
                         state.clear_keyboard_focus();
                     }
                     WaylandCommand::ClearPointerFocus => {
+                        wl_carry.reset();
+                        relative_acc.clear();
                         state.clear_pointer_focus();
                     }
-                    WaylandCommand::ReseatPrimaryPointerFocus => {
-                        state.reseat_primary_pointer_focus();
+                    WaylandCommand::ReactivatePrimaryPointerConstraints => {
+                        state.reactivate_primary_pointer_constraints();
                     }
                     WaylandCommand::SetPaneActivated { pane_id, activated } => {
                         state.set_pane_activated(&pane_id, activated);
+                    }
+                    WaylandCommand::DismissPopupsExcept { keep_pane_id } => {
+                        state.dismiss_all_grabbed_popups_except(keep_pane_id.as_deref());
                     }
                     WaylandCommand::Shutdown => {
                         info!("[lotus-nest] shutting down Wayland event loop");
@@ -884,8 +1282,7 @@ impl LotusWaylandServer {
                     }
                     // Motion arms are drained above into coalesced pending.
                     WaylandCommand::PointerMotion { .. }
-                    | WaylandCommand::PointerMotionForPane { .. }
-                    | WaylandCommand::PointerRelativeMotion { .. } => unreachable!(),
+                    | WaylandCommand::PointerMotionForPane { .. } => unreachable!(),
                         }
                     }
                 }
@@ -894,32 +1291,105 @@ impl LotusWaylandServer {
                 &mut state,
                 &mut pending_motion_global,
                 &mut pending_motion_pane,
-                &mut pending_rel_dx,
-                &mut pending_rel_dy,
             );
+            if !relative_acc.latch_only_vsync() {
+                drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
+            }
+            if let Some(release_at_ns) = pending_frame_done_at_ns {
+                if crate::pacing::clock_monotonic_ns() >= release_at_ns {
+                    pending_frame_done_at_ns = None;
+                    fire_frame_done(
+                        &mut state,
+                        &relative_acc,
+                        &mut wl_carry,
+                        &mut last_host_frame_done,
+                    );
+                }
+            }
 
             // Dispatch incoming requests from clients and flush outgoing events
             let _ = display.dispatch_clients(&mut state);
             let _ = display.flush_clients();
 
-            // Dispatch calloop events with a short timeout to handle commands responsively
-            let dispatch_res = event_loop.dispatch(Some(Duration::from_millis(1)), &mut state);
+            // Commits exported a sync_file while the write was still in flight.
+            // calloop wakes on that fd; the host is not polled and does not block.
+            for (fd, desc) in state.take_pending_acquire() {
+                let fallback = desc.clone();
+                let queued = std::cell::RefCell::new(Some(desc));
+                let source = Generic::new(fd, Interest::READ, Mode::OneShot);
+                if let Err(err) = loop_handle.insert_source(source, move |_ready, _fd, state| {
+                    if let Some(queued) = queued.borrow_mut().take() {
+                        let surface_id = queued.surface_id;
+                        let _ = state
+                            .event_sender
+                            .send(WaylandEvent::FrameCommitted(queued));
+                        state.wake_for_committed_frame(surface_id);
+                    }
+                    Ok(smithay::reexports::calloop::PostAction::Remove)
+                }) {
+                    warn!("[lotus-nest] acquire fence not armed ({err})");
+                    let surface_id = fallback.surface_id;
+                    let _ = state
+                        .event_sender
+                        .send(WaylandEvent::FrameCommitted(fallback));
+                    state.wake_for_committed_frame(surface_id);
+                }
+            }
+
+            // All real events (client sockets, Display fd, host command ping, XWayland,
+            // acquire sync_file fds) wake epoll directly; timeout bounds JIT timer & watchdog.
+            let refresh_mhz = state.refresh_rate_millihertz.max(1);
+            let period = Duration::from_nanos(1_000_000_000_000u64 / refresh_mhz as u64);
+            let stall_limit = period.saturating_mul(2).max(Duration::from_millis(32));
+            let mut dispatch_timeout = stall_limit.min(Duration::from_millis(16));
+            if let Some(release_at_ns) = pending_frame_done_at_ns {
+                let now_ns = crate::pacing::clock_monotonic_ns();
+                let rem_ns = release_at_ns.saturating_sub(now_ns);
+                if rem_ns <= 250_000 {
+                    // Within 0.25 ms of JIT target — fire now instead of sub-ms epoll spin.
+                    pending_frame_done_at_ns = None;
+                    fire_frame_done(
+                        &mut state,
+                        &relative_acc,
+                        &mut wl_carry,
+                        &mut last_host_frame_done,
+                    );
+                    let _ = display.flush_clients();
+                } else {
+                    // Ceiling to whole ms so epoll_wait never receives timeout=0 and busy-spins.
+                    let rem_ms = ((rem_ns + 999_999) / 1_000_000).max(1);
+                    dispatch_timeout = dispatch_timeout.min(Duration::from_millis(rem_ms));
+                }
+            }
+            let dispatch_res = event_loop.dispatch(Some(dispatch_timeout), &mut state);
             if let Err(e) = dispatch_res {
                 error!("[lotus-nest] event loop dispatch error: {:?}", e);
             }
 
+            // Release JIT FrameDone as soon as its deadline lands, flushing input + callback in one write.
+            if let Some(release_at_ns) = pending_frame_done_at_ns {
+                if crate::pacing::clock_monotonic_ns() >= release_at_ns {
+                    pending_frame_done_at_ns = None;
+                    fire_frame_done(
+                        &mut state,
+                        &relative_acc,
+                        &mut wl_carry,
+                        &mut last_host_frame_done,
+                    );
+                    let _ = display.flush_clients();
+                }
+            }
+
             // Stalled-host watchdog only — do NOT ack frames on a free-running 8ms
             // clock (that raced nested clients to ~125Hz then stalled at 100ms+).
-            let refresh_mhz = state.refresh_rate_millihertz.max(1);
-            let period = Duration::from_nanos(1_000_000_000_000u64 / refresh_mhz as u64);
-            let stall_limit = period.saturating_mul(2).max(Duration::from_millis(32));
             if last_host_frame_done.elapsed() >= stall_limit {
-                let ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u32)
-                    .unwrap_or(0);
-                state.send_frame_callbacks(ms);
-                state.send_presentation_feedback(ms);
+                pending_frame_done_at_ns = None;
+                fire_frame_done(
+                    &mut state,
+                    &relative_acc,
+                    &mut wl_carry,
+                    &mut last_host_frame_done,
+                );
                 // Drop the previous DMA-BUF fd so double-buffered Xwayland can recycle
                 // when gamescope stops delivering host RedrawRequested.
                 // Do not drop `buffer_holds` here. Those pins are the scanned-out
@@ -927,7 +1397,13 @@ impl LotusWaylandServer {
                 // rewrite the image a spare present then samples.
                 state.previous_dmabuf = None;
                 let _ = display.flush_clients();
-                last_host_frame_done = std::time::Instant::now();
+            }
+
+            if exit_tracker.should_exit_after_grace(
+                std::time::Instant::now(),
+                Duration::from_millis(PRIMARY_EXIT_GRACE_MS),
+            ) {
+                exit_tracker.request_exit();
             }
         }
     }
@@ -946,7 +1422,7 @@ impl LotusWaylandServer {
         if skip {
             return;
         }
-        let _ = self.command_sender.send(WaylandCommand::ResizePane {
+        self.send_command(WaylandCommand::ResizePane {
             pane_id: pane_id.to_string(),
             width: w,
             height: h,
@@ -992,7 +1468,7 @@ impl LotusWaylandServer {
             match ListeningSocket::bind_absolute(socket_path.clone()) {
                 Ok(socket) => {
                     info!("[lotus-nest] bound dedicated socket for pane '{}' at {:?}", pane_id, socket_path);
-                    let _ = self.command_sender.send(WaylandCommand::AddPaneListener {
+                    self.send_command(WaylandCommand::AddPaneListener {
                         pane_id: pane_id.clone(),
                         socket,
                     });
@@ -1062,7 +1538,7 @@ impl LotusWaylandServer {
     }
 
     pub fn send_pane_visible(&self, pane_id: &str, visible: bool) {
-        let _ = self.command_sender.send(WaylandCommand::SetPaneVisible {
+        self.send_command(WaylandCommand::SetPaneVisible {
             pane_id: pane_id.to_string(),
             visible,
         });
@@ -1076,37 +1552,41 @@ impl LotusWaylandServer {
     }
 
     pub fn focus_pane(&self, pane_id: &str) {
-        let _ = self.command_sender.send(WaylandCommand::FocusKeyboardPane {
+        self.send_command(WaylandCommand::FocusKeyboardPane {
             pane_id: pane_id.to_string(),
         });
-        let _ = self.command_sender.send(WaylandCommand::SetPaneActivated {
+        self.send_command(WaylandCommand::SetPaneActivated {
             pane_id: pane_id.to_string(),
             activated: true,
         });
     }
 
     pub fn clear_keyboard_focus(&self) {
-        let _ = self.command_sender.send(WaylandCommand::ClearKeyboardFocus);
+        self.send_command(WaylandCommand::ClearKeyboardFocus);
     }
 
     pub fn clear_pointer_focus(&self) {
-        let _ = self.command_sender.send(WaylandCommand::ClearPointerFocus);
+        self.send_command(WaylandCommand::ClearPointerFocus);
     }
 
-    pub fn reseat_primary_pointer_focus(&self) {
-        let _ = self
-            .command_sender
-            .send(WaylandCommand::ReseatPrimaryPointerFocus);
+    pub fn reactivate_primary_pointer_constraints(&self) {
+        self.send_command(WaylandCommand::ReactivatePrimaryPointerConstraints);
     }
 
     pub fn set_host_game_mode(&self, enabled: bool) {
-        let _ = self.command_sender.send(WaylandCommand::SetHostGameMode { enabled });
+        self.send_command(WaylandCommand::SetHostGameMode { enabled });
     }
 
     pub fn set_pane_activated(&self, pane_id: &str, activated: bool) {
-        let _ = self.command_sender.send(WaylandCommand::SetPaneActivated {
+        self.send_command(WaylandCommand::SetPaneActivated {
             pane_id: pane_id.to_string(),
             activated,
+        });
+    }
+
+    pub fn dismiss_popups_except(&self, keep_pane_id: Option<&str>) {
+        self.send_command(WaylandCommand::DismissPopupsExcept {
+            keep_pane_id: keep_pane_id.map(|s| s.to_string()),
         });
     }
 
@@ -1115,7 +1595,7 @@ impl LotusWaylandServer {
         if let Some(p) = panes.iter().find(|p| p.is_primary) {
             let pane_id = p.pane_id.clone();
             drop(panes);
-            let _ = self.command_sender.send(WaylandCommand::FocusKeyboardPane {
+            self.send_command(WaylandCommand::FocusKeyboardPane {
                 pane_id: pane_id.clone(),
             });
             return Some(pane_id);
@@ -1124,7 +1604,7 @@ impl LotusWaylandServer {
     }
 
     pub fn send_pointer_motion_to_pane(&self, pane_id: &str, x: f64, y: f64) {
-        let _ = self.command_sender.send(WaylandCommand::PointerMotionForPane {
+        self.send_command(WaylandCommand::PointerMotionForPane {
             pane_id: pane_id.to_string(),
             x,
             y,
@@ -1139,7 +1619,7 @@ impl LotusWaylandServer {
         button: u32,
         pressed: bool,
     ) {
-        let _ = self.command_sender.send(WaylandCommand::PointerButtonForPane {
+        self.send_command(WaylandCommand::PointerButtonForPane {
             pane_id: pane_id.to_string(),
             x,
             y,
@@ -1159,7 +1639,7 @@ impl LotusWaylandServer {
         v120_vertical: Option<i32>,
         wheel: bool,
     ) {
-        let _ = self.command_sender.send(WaylandCommand::PointerAxisForPane {
+        self.send_command(WaylandCommand::PointerAxisForPane {
             pane_id: pane_id.to_string(),
             x,
             y,
@@ -1172,10 +1652,20 @@ impl LotusWaylandServer {
     }
 
     pub fn send_keyboard_to_pane(&self, pane_id: &str, keycode: u32, pressed: bool) {
-        let _ = self.command_sender.send(WaylandCommand::KeyboardKeyForPane {
+        self.send_command(WaylandCommand::KeyboardKeyForPane {
             pane_id: pane_id.to_string(),
             keycode,
             pressed,
+        });
+    }
+
+    pub fn send_text_to_pane(&self, pane_id: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.send_command(WaylandCommand::TextForPane {
+            pane_id: pane_id.to_string(),
+            text: text.to_string(),
         });
     }
 
@@ -1207,7 +1697,17 @@ impl LotusWaylandServer {
             );
             return;
         }
+        let dropped = latch.take_last_dropped();
         let waiting_after = latch.waiting();
+        if !dropped.is_empty() {
+            for _ in &dropped {
+                self.presentation_handoff.discard_oldest(surface_id);
+            }
+            self.send_command(WaylandCommand::ReleaseSkipped {
+                surface_id,
+                seqs: dropped,
+            });
+        }
         if std::env::var_os("ATRIUM_MEM_DIAG").is_some() && waiting_before >= 2 {
             static LAST_LATCH_LOG: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
@@ -1228,6 +1728,7 @@ impl LotusWaylandServer {
     }
 
     /// One new client frame per present. Empty means hold the texture already shown.
+    /// Frames reach this queue only after their dma-buf write fence has signaled.
     fn promote_vsync_frames(
         &mut self,
         latest_descs: &mut std::collections::HashMap<u32, DmabufFrameDescriptor>,
@@ -1301,6 +1802,11 @@ impl LotusWaylandServer {
         }
     }
 
+    /// True when at least one newly-popped client frame is awaiting a real swap.
+    pub fn has_frames_awaiting_present(&self) -> bool {
+        !self.awaiting_present.is_empty()
+    }
+
     /// Seqs whose textures were imported. The caller sends these after a real swap.
     pub fn take_frames_awaiting_present(&mut self) -> Vec<(u32, u64)> {
         std::mem::take(&mut self.awaiting_present)
@@ -1320,9 +1826,7 @@ impl LotusWaylandServer {
         if seq == 0 {
             return;
         }
-        let _ = self
-            .command_sender
-            .send(WaylandCommand::FramePresented { surface_id, seq });
+        self.send_command(WaylandCommand::FramePresented { surface_id, seq });
     }
 
     /// True when a newer client frame is queued behind the one just imported.
@@ -1390,11 +1894,11 @@ impl LotusWaylandServer {
                 }
                 WaylandEvent::ClientDisconnected => {
                     debug!("[lotus-nest] client disconnected from nested sub-compositor");
-                    if self.primary_ever_presented.load(Ordering::SeqCst)
-                        && self.count_primary_surfaces() == 0
+                    if self.exit_tracker.primary_ever_presented()
+                        && self.exit_tracker.count_managed_primary_surfaces() == 0
                     {
-                        if let Some(primary_id) = self.primary_pane_id() {
-                            self.on_primary_surface_closed(&primary_id, u32::MAX);
+                        if let Some(primary_id) = self.exit_tracker.primary_pane_id() {
+                            self.exit_tracker.on_surface_closed(&primary_id, u32::MAX);
                         }
                     }
                 }
@@ -1407,7 +1911,137 @@ impl LotusWaylandServer {
                 }
                 WaylandEvent::WindowClosed { pane_id, surface_id } => {
                     debug!("[lotus-nest] window closed on pane '{}': id={}", pane_id, surface_id);
-                    self.on_primary_surface_closed(&pane_id, surface_id);
+                    self.exit_tracker.on_surface_closed(&pane_id, surface_id);
+                }
+                WaylandEvent::PopupConfigured {
+                    pane_id,
+                    surface_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    self.popup_panes.insert(surface_id, pane_id.clone());
+                    let slot_arc = {
+                        let panes = self.panes.lock();
+                        panes
+                            .iter()
+                            .find(|p| p.pane_id == pane_id)
+                            .map(|p| p.slot.clone())
+                    };
+                    if let Some(slot_arc) = slot_arc {
+                        let mut guard = slot_arc.lock();
+                        if let Some(p) = guard.popups.iter_mut().find(|p| p.surface_id == surface_id) {
+                            p.x = x;
+                            p.y = y;
+                            if p.width == 0 && width > 0 {
+                                p.width = width;
+                            }
+                            if p.height == 0 && height > 0 {
+                                p.height = height;
+                            }
+                            if p.texture.is_some() && !dirty_panes.contains(&pane_id) {
+                                dirty_panes.push(pane_id.clone());
+                            }
+                        } else {
+                            guard.popups.push(ExternalPopupSlot {
+                                surface_id,
+                                x,
+                                y,
+                                texture: None,
+                                egl_image: 0,
+                                target: glow::TEXTURE_2D,
+                                is_external_oes: false,
+                                width,
+                                height,
+                                y_inverted: false,
+                            });
+                        }
+                    }
+                }
+                WaylandEvent::PopupUnmapped { pane_id, surface_id } => {
+                    latest_descs.remove(&surface_id);
+                    latest_shms.remove(&surface_id);
+                    self.vsync_latches.remove(&surface_id);
+                    let slot_arc = {
+                        let panes = self.panes.lock();
+                        panes
+                            .iter()
+                            .find(|p| p.pane_id == pane_id)
+                            .map(|p| p.slot.clone())
+                    };
+                    if let Some(slot_arc) = slot_arc {
+                        let released = {
+                            let mut guard = slot_arc.lock();
+                            guard
+                                .popups
+                                .iter_mut()
+                                .find(|p| p.surface_id == surface_id)
+                                .map(|p| {
+                                    let tex = p.texture.take();
+                                    let img = std::mem::replace(&mut p.egl_image, 0);
+                                    (tex, img)
+                                })
+                        };
+                        if let Some((old_tex, old_img)) = released {
+                            unsafe {
+                                use glow::HasContext;
+                                if let Some(tex) = old_tex {
+                                    gl.delete_texture(tex);
+                                }
+                            }
+                            if old_img != 0 {
+                                self.importer
+                                    .destroy_image(old_img as *mut std::ffi::c_void);
+                            }
+                            if !dirty_panes.contains(&pane_id) {
+                                dirty_panes.push(pane_id);
+                            }
+                        }
+                    }
+                }
+                WaylandEvent::PopupDestroyed { pane_id, surface_id } => {
+                    self.popup_panes.remove(&surface_id);
+                    latest_descs.remove(&surface_id);
+                    latest_shms.remove(&surface_id);
+                    self.vsync_latches.remove(&surface_id);
+                    let slot_arc = {
+                        let panes = self.panes.lock();
+                        panes
+                            .iter()
+                            .find(|p| p.pane_id == pane_id)
+                            .map(|p| p.slot.clone())
+                    };
+                    if let Some(slot_arc) = slot_arc {
+                        let removed = {
+                            let mut guard = slot_arc.lock();
+                            if let Some(pos) = guard
+                                .popups
+                                .iter()
+                                .position(|p| p.surface_id == surface_id)
+                            {
+                                let p = guard.popups.remove(pos);
+                                Some((p.texture, p.egl_image))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((old_tex, old_img)) = removed {
+                            unsafe {
+                                use glow::HasContext;
+                                if let Some(tex) = old_tex {
+                                    gl.delete_texture(tex);
+                                }
+                            }
+                            if old_img != 0 {
+                                self.importer
+                                    .destroy_image(old_img as *mut std::ffi::c_void);
+                            }
+                            if !dirty_panes.contains(&pane_id) {
+                                dirty_panes.push(pane_id);
+                            }
+                        }
+                    }
                 }
                 WaylandEvent::CursorChanged(_) => {
                     // Applied immediately via EngineCommand::NestedCursor; ignore here.
@@ -1429,47 +2063,117 @@ impl LotusWaylandServer {
             let mut latched_feedback = false;
             match self.importer.import_texture(gl, &desc) {
                 Ok(imported) => {
-                    let pane_info = {
-                        let s2p = self.surface_to_pane.lock();
-                        let panes = self.panes.lock();
-                        if let Some(p_id) = s2p.get(&surface_id).cloned() {
-                            panes.iter().find(|p| p.pane_id == p_id).map(|p| {
-                                (
-                                    p.pane_id.clone(),
-                                    p.is_primary,
-                                    p.slot.clone(),
-                                    p.active_surface_id.clone(),
-                                )
-                            })
-                        } else {
-                            None
-                        }
-                    };
-
                     let mut applied = false;
-                    if let Some((pane_id, is_primary, slot, active_sid)) = pane_info {
+                    if let Some(popup_pane_id) = self.popup_panes.get(&surface_id).cloned() {
+                        let slot_arc = {
+                            let panes = self.panes.lock();
+                            panes
+                                .iter()
+                                .find(|p| p.pane_id == popup_pane_id)
+                                .map(|p| p.slot.clone())
+                        };
+                        if let Some(slot_arc) = slot_arc {
+                            let image_bits = imported.egl_image as usize;
+                            let (old_tex, old_image) = {
+                                let mut guard = slot_arc.lock();
+                                if let Some(p) =
+                                    guard.popups.iter_mut().find(|p| p.surface_id == surface_id)
+                                {
+                                    let old_tex = p.texture.take();
+                                    let old_image = std::mem::replace(&mut p.egl_image, image_bits);
+                                    p.texture = Some(imported.texture);
+                                    p.target = imported.target;
+                                    p.is_external_oes = imported.is_external_oes;
+                                    p.width = imported.width;
+                                    p.height = imported.height;
+                                    p.y_inverted = imported.y_inverted;
+                                    (old_tex, old_image)
+                                } else {
+                                    guard.popups.push(ExternalPopupSlot {
+                                        surface_id,
+                                        x: 0,
+                                        y: 0,
+                                        texture: Some(imported.texture),
+                                        egl_image: image_bits,
+                                        target: imported.target,
+                                        is_external_oes: imported.is_external_oes,
+                                        width: imported.width,
+                                        height: imported.height,
+                                        y_inverted: imported.y_inverted,
+                                    });
+                                    (None, 0)
+                                }
+                            };
+                            unsafe {
+                                use glow::HasContext;
+                                if let Some(tex) = old_tex {
+                                    gl.delete_texture(tex);
+                                }
+                            }
+                            if old_image != 0 {
+                                self.importer
+                                    .destroy_image(old_image as *mut std::ffi::c_void);
+                            }
+                            if !dirty_panes.contains(&popup_pane_id) {
+                                dirty_panes.push(popup_pane_id);
+                            }
+                            self.note_vsync_frame(surface_id, commit_seq);
+                            self.presentation_handoff.latch_surface(surface_id);
+                            latched_feedback = true;
+                            applied = true;
+                        }
+                    } else {
+                        let pane_info = {
+                            let s2p = self.surface_to_pane.lock();
+                            let panes = self.panes.lock();
+                            if let Some(p_id) = s2p.get(&surface_id).cloned() {
+                                panes.iter().find(|p| p.pane_id == p_id).map(|p| {
+                                    (
+                                        p.pane_id.clone(),
+                                        p.is_primary,
+                                        p.slot.clone(),
+                                        p.active_surface_id.clone(),
+                                    )
+                                })
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some((pane_id, is_primary, slot, active_sid)) = pane_info {
+                        let is_splash_or_or = self
+                            .splash_or_override_surfaces
+                            .lock()
+                            .contains(&surface_id);
                         let mut apply = true;
                         if is_primary {
                             let active = active_sid.load(Ordering::SeqCst);
-                            let px = imported.width.saturating_mul(imported.height);
-                            let tiny = imported.width <= 64 && imported.height <= 64;
-                            if tiny && active != u32::MAX && active != surface_id {
-                                apply = false;
-                            } else if !tiny && (active == u32::MAX || active != surface_id) {
-                                let cur = slot.lock();
-                                let cur_px = cur.width.saturating_mul(cur.height);
-                                drop(cur);
-                                if px >= cur_px || active == u32::MAX {
-                                    active_sid.store(surface_id, Ordering::SeqCst);
-                                } else {
+                            let active_is_managed = active != u32::MAX
+                                && !self.splash_or_override_surfaces.lock().contains(&active);
+                            if is_splash_or_or {
+                                if active_is_managed {
                                     apply = false;
                                 }
-                            } else if !tiny && active != u32::MAX && active != surface_id {
-                                apply = false;
+                            } else {
+                                let px = imported.width.saturating_mul(imported.height);
+                                let tiny = imported.width <= 64 && imported.height <= 64;
+                                if tiny && active_is_managed && active != surface_id {
+                                    apply = false;
+                                } else if !tiny && (!active_is_managed || active != surface_id) {
+                                    let cur = slot.lock();
+                                    let cur_px = cur.width.saturating_mul(cur.height);
+                                    drop(cur);
+                                    if !active_is_managed || px >= cur_px {
+                                        active_sid.store(surface_id, Ordering::SeqCst);
+                                    } else {
+                                        apply = false;
+                                    }
+                                }
                             }
                         }
 
                         if apply {
+                            let center = (is_primary && is_splash_or_or).then_some(self.output_size);
                             // Drop the previous DMA import once — pane slot and the
                             // primary default slot share the same GL texture name.
                             let image_bits = imported.egl_image as usize;
@@ -1484,6 +2188,7 @@ impl LotusWaylandServer {
                                 guard.width = imported.width;
                                 guard.height = imported.height;
                                 guard.y_inverted = imported.y_inverted;
+                                guard.center_in_output = center;
                                 (old_tex, old_image)
                             };
 
@@ -1496,18 +2201,19 @@ impl LotusWaylandServer {
                                 def_guard.width = imported.width;
                                 def_guard.height = imported.height;
                                 def_guard.y_inverted = imported.y_inverted;
-                                if imported.width > 64 && imported.height > 64 {
-                                    self.note_primary_presented();
+                                def_guard.center_in_output = center;
+                                if !is_splash_or_or && imported.width > 64 && imported.height > 64 {
+                                    self.exit_tracker.note_primary_presented();
                                 }
                             }
 
-                            unsafe {
-                                use glow::HasContext;
-                                if let Some(tex) = old_tex {
-                                    gl.delete_texture(tex);
-                                }
-                            }
                             if old_image != 0 {
+                                unsafe {
+                                    use glow::HasContext;
+                                    if let Some(tex) = old_tex {
+                                        gl.delete_texture(tex);
+                                    }
+                                }
                                 self.importer
                                     .destroy_image(old_image as *mut std::ffi::c_void);
                             }
@@ -1521,6 +2227,7 @@ impl LotusWaylandServer {
                             latched_feedback = true;
                             applied = true;
                         }
+                    }
                     }
                     if !applied {
                         unsafe {
@@ -1540,11 +2247,129 @@ impl LotusWaylandServer {
             }
         }
 
-        for (surface_id, (commit_seq, width, height, _stride, data)) in latest_shms {
+        for (surface_id, (commit_seq, width, height, stride, data)) in latest_shms {
+            let popup_pane_id = self.popup_panes.get(&surface_id).cloned();
             // Pointer images are ≤128px. A cursor commit that raced set_cursor
             // must not replace the pane texture (it would scale to the window).
-            if width > 0 && height > 0 && width <= 128 && height <= 128 {
+            // Never drop registered xdg_popup buffers here (tooltips/menus can be small).
+            if popup_pane_id.is_none() && width > 0 && height > 0 && width <= 128 && height <= 128 {
                 if commit_seq > 0 {
+                    self.presentation_handoff.discard_oldest(surface_id);
+                }
+                continue;
+            }
+            if let Some(pane_id) = popup_pane_id {
+                let mut latched_feedback = false;
+                let slot_arc = {
+                    let panes = self.panes.lock();
+                    panes
+                        .iter()
+                        .find(|p| p.pane_id == pane_id)
+                        .map(|p| p.slot.clone())
+                };
+                if let Some(slot_arc) = slot_arc {
+                    let (tex_to_reuse, old_image) = {
+                        let mut guard = slot_arc.lock();
+                        if let Some(p) =
+                            guard.popups.iter_mut().find(|p| p.surface_id == surface_id)
+                        {
+                            if p.egl_image != 0 {
+                                let img = std::mem::replace(&mut p.egl_image, 0);
+                                (p.texture.take(), img)
+                            } else {
+                                (p.texture, 0)
+                            }
+                        } else {
+                            (None, 0)
+                        }
+                    };
+                    if old_image != 0 {
+                        unsafe {
+                            use glow::HasContext;
+                            if let Some(old_tex) = tex_to_reuse {
+                                gl.delete_texture(old_tex);
+                            }
+                        }
+                        self.importer
+                            .destroy_image(old_image as *mut std::ffi::c_void);
+                    }
+                    let tex = unsafe {
+                        use glow::HasContext;
+                        let tex = if old_image == 0 {
+                            tex_to_reuse
+                        } else {
+                            None
+                        }
+                        .unwrap_or_else(|| {
+                            let t = gl.create_texture().expect("Failed to create popup SHM GL texture");
+                            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                            t
+                        });
+                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                        let row_len = if stride > 0 && stride != width * 4 && stride % 4 == 0 {
+                            (stride / 4) as i32
+                        } else {
+                            0
+                        };
+                        if row_len != 0 {
+                            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_len);
+                        }
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::RGBA as i32,
+                            width as i32,
+                            height as i32,
+                            0,
+                            glow::BGRA,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(&data)),
+                        );
+                        if row_len != 0 {
+                            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                        }
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+                        tex
+                    };
+                    {
+                        let mut guard = slot_arc.lock();
+                        if let Some(p) =
+                            guard.popups.iter_mut().find(|p| p.surface_id == surface_id)
+                        {
+                            p.texture = Some(tex);
+                            p.egl_image = 0;
+                            p.target = glow::TEXTURE_2D;
+                            p.is_external_oes = false;
+                            p.width = width;
+                            p.height = height;
+                            p.y_inverted = false;
+                        } else {
+                            guard.popups.push(ExternalPopupSlot {
+                                surface_id,
+                                x: 0,
+                                y: 0,
+                                texture: Some(tex),
+                                egl_image: 0,
+                                target: glow::TEXTURE_2D,
+                                is_external_oes: false,
+                                width,
+                                height,
+                                y_inverted: false,
+                            });
+                        }
+                    }
+                    if !dirty_panes.contains(&pane_id) {
+                        dirty_panes.push(pane_id);
+                    }
+                    self.note_vsync_frame(surface_id, commit_seq);
+                    self.presentation_handoff.latch_surface(surface_id);
+                    latched_feedback = true;
+                }
+                if commit_seq > 0 && !latched_feedback {
                     self.presentation_handoff.discard_oldest(surface_id);
                 }
                 continue;
@@ -1560,6 +2385,7 @@ impl LotusWaylandServer {
                             p.is_primary,
                             p.slot.clone(),
                             p.shm_texture.clone(),
+                            p.active_surface_id.clone(),
                         )
                     })
                 } else {
@@ -1567,11 +2393,48 @@ impl LotusWaylandServer {
                 }
             };
 
-            if let Some((pane_id, is_primary, slot, shm_tex_arc)) = pane_info {
+            if let Some((pane_id, is_primary, slot, shm_tex_arc, active_sid)) = pane_info {
+                let is_splash_or_or = self
+                    .splash_or_override_surfaces
+                    .lock()
+                    .contains(&surface_id);
+                let mut apply = true;
+                if is_primary {
+                    let active = active_sid.load(Ordering::SeqCst);
+                    let active_is_managed = active != u32::MAX
+                        && !self.splash_or_override_surfaces.lock().contains(&active);
+                    if is_splash_or_or {
+                        if active_is_managed {
+                            apply = false;
+                        }
+                    } else {
+                        let px = width.saturating_mul(height);
+                        let tiny = width <= 64 && height <= 64;
+                        if tiny && active_is_managed && active != surface_id {
+                            apply = false;
+                        } else if !tiny && (!active_is_managed || active != surface_id) {
+                            let cur = slot.lock();
+                            let cur_px = cur.width.saturating_mul(cur.height);
+                            drop(cur);
+                            if !active_is_managed || px >= cur_px {
+                                active_sid.store(surface_id, Ordering::SeqCst);
+                            } else {
+                                apply = false;
+                            }
+                        }
+                    }
+                }
+                if !apply {
+                    if commit_seq > 0 {
+                        self.presentation_handoff.discard_oldest(surface_id);
+                    }
+                    continue;
+                }
+                let center = (is_primary && is_splash_or_or).then_some(self.output_size);
                 unsafe {
                     use glow::HasContext;
                     let mut tex_guard = shm_tex_arc.lock();
-                    let tex = tex_guard.get_or_insert_with(|| {
+                    let tex = *tex_guard.get_or_insert_with(|| {
                         let t = gl.create_texture().expect("Failed to create SHM GL texture");
                         gl.bind_texture(glow::TEXTURE_2D, Some(t));
                         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
@@ -1581,7 +2444,15 @@ impl LotusWaylandServer {
                         t
                     });
 
-                    gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    let row_len = if stride > 0 && stride != width * 4 && stride % 4 == 0 {
+                        (stride / 4) as i32
+                    } else {
+                        0
+                    };
+                    if row_len != 0 {
+                        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_len);
+                    }
                     gl.tex_image_2d(
                         glow::TEXTURE_2D,
                         0,
@@ -1593,29 +2464,56 @@ impl LotusWaylandServer {
                         glow::UNSIGNED_BYTE,
                         glow::PixelUnpackData::Slice(Some(&data)),
                     );
+                    if row_len != 0 {
+                        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+                    }
                     gl.bind_texture(glow::TEXTURE_2D, None);
+                    drop(tex_guard);
 
-                    let mut guard = slot.lock();
-                    guard.current_texture = Some(*tex);
-                    guard.target = glow::TEXTURE_2D;
-                    guard.is_external_oes = false;
-                    guard.width = width;
-                    guard.height = height;
-                    // wl_shm is top-down. glTexImage2D stores row0 at the GL
-                    // bottom, so the compositor must flip V (y_inverted=false →
-                    // flip_y=1). Hardcoding true left weston-terminal upside-down.
-                    guard.y_inverted = false;
+                    let (old_dma_tex, old_dma_image) = {
+                        let mut guard = slot.lock();
+                        let prev = if guard.current_egl_image != 0 {
+                            (
+                                guard.current_texture.take(),
+                                std::mem::replace(&mut guard.current_egl_image, 0),
+                            )
+                        } else {
+                            (None, 0)
+                        };
+                        guard.current_texture = Some(tex);
+                        guard.target = glow::TEXTURE_2D;
+                        guard.is_external_oes = false;
+                        guard.width = width;
+                        guard.height = height;
+                        // wl_shm is top-down. glTexImage2D stores row0 at the GL
+                        // bottom, so the compositor must flip V (y_inverted=false →
+                        // flip_y=1). Hardcoding true left weston-terminal upside-down.
+                        guard.y_inverted = false;
+                        guard.center_in_output = center;
+                        prev
+                    };
 
                     if is_primary {
                         let mut def_guard = self.slot.lock();
-                        def_guard.current_texture = Some(*tex);
+                        def_guard.current_texture = Some(tex);
+                        def_guard.current_egl_image = 0;
                         def_guard.target = glow::TEXTURE_2D;
+                        def_guard.is_external_oes = false;
                         def_guard.width = width;
                         def_guard.height = height;
                         def_guard.y_inverted = false;
-                        if width > 64 && height > 64 {
-                            self.note_primary_presented();
+                        def_guard.center_in_output = center;
+                        if !is_splash_or_or && width > 64 && height > 64 {
+                            self.exit_tracker.note_primary_presented();
                         }
+                    }
+
+                    if old_dma_image != 0 {
+                        if let Some(old_tex) = old_dma_tex {
+                            gl.delete_texture(old_tex);
+                        }
+                        self.importer
+                            .destroy_image(old_dma_image as *mut std::ffi::c_void);
                     }
 
                     if !dirty_panes.contains(&pane_id) {
@@ -1669,138 +2567,38 @@ impl LotusWaylandServer {
         // FrameDone + buffer release happen AFTER the host swap (app.rs), not here.
         // Acking before present free-runs the game against a late scanout clock.
 
-        self.maybe_request_exit_after_primary_gone();
+        if self.exit_tracker.should_exit_after_grace(
+            std::time::Instant::now(),
+            Duration::from_millis(PRIMARY_EXIT_GRACE_MS),
+        ) {
+            self.exit_tracker.request_exit();
+        }
 
         dirty_panes
     }
 
-    fn note_primary_presented(&self) {
-        self.primary_ever_presented.store(true, Ordering::SeqCst);
-        *self.primary_empty_since.lock() = None;
-    }
-
-    fn primary_pane_id(&self) -> Option<String> {
-        self.panes
-            .lock()
-            .iter()
-            .find(|p| p.is_primary)
-            .map(|p| p.pane_id.clone())
-    }
-
-    fn count_primary_surfaces(&self) -> usize {
-        let Some(primary_id) = self.primary_pane_id() else {
-            return 0;
-        };
-        self.surface_to_pane
-            .lock()
-            .values()
-            .filter(|id| id.as_str() == primary_id)
-            .count()
-    }
-
-    fn on_primary_surface_closed(&self, pane_id: &str, surface_id: u32) {
-        let mut was_active = false;
-        {
-            let mut s2p = self.surface_to_pane.lock();
-            s2p.remove(&surface_id);
-        }
-        {
-            let panes = self.panes.lock();
-            if let Some(p) = panes.iter().find(|p| p.pane_id == pane_id) {
-                if p.surface_id.load(Ordering::SeqCst) == surface_id {
-                    p.surface_id.store(u32::MAX, Ordering::SeqCst);
-                }
-                if p.active_surface_id.load(Ordering::SeqCst) == surface_id {
-                    p.active_surface_id.store(u32::MAX, Ordering::SeqCst);
-                    was_active = true;
-                }
-            }
-        }
-
-        let Some(primary_id) = self.primary_pane_id() else {
-            return;
-        };
-        if pane_id != primary_id {
-            return;
-        }
-        if !self.primary_ever_presented.load(Ordering::SeqCst) {
-            return;
-        }
-        // Alt+F4 kills the real game window; Steam/Proton helpers (1×1) may linger.
-        // Arm exit when the active game surface dies or nothing remains mapped.
-        let remaining = self.count_primary_surfaces();
-        if was_active || remaining == 0 {
-            let mut empty = self.primary_empty_since.lock();
-            if empty.is_none() {
-                info!(
-                    "[lotus-nest] primary game window gone (active={}, remaining={}) — arming exit debounce",
-                    was_active, remaining
-                );
-                *empty = Some(std::time::Instant::now());
-            }
-        }
-    }
-
-    /// Proton/Steam often leave the launcher PID alive after Alt+F4; tear down when
-    /// the primary game window is gone (after a short debounce for remount races).
-    fn maybe_request_exit_after_primary_gone(&self) {
-        if self.primary_exit_requested.load(Ordering::SeqCst) {
-            return;
-        }
-        if !self.primary_ever_presented.load(Ordering::SeqCst) {
-            return;
-        }
-        let since = {
-            let empty = self.primary_empty_since.lock();
-            match *empty {
-                Some(t) => t,
-                None => return,
-            }
-        };
-        // A new present clears this timer, so a Steam helper window that dies
-        // before the game maps does not close the host. Once the real window
-        // is gone, tear down promptly even if a launcher pid is still alive.
-        if since.elapsed() < Duration::from_millis(1200) {
-            return;
-        }
-        // A new real present clears empty_since via note_primary_presented.
-        if self
-            .primary_exit_requested
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
-        info!(
-            "[lotus-nest] primary game gone — closing atrium window '{}'",
-            self.window_id
-        );
-        if let Some(proxy) = crate::app::EVENT_LOOP_PROXY.get() {
-            let _ = proxy.send_event(crate::app::EngineCommand::CloseWindow(
-                self.window_id.clone(),
-            ));
-        }
-    }
-
     /// Forward a keyboard key event to the sub-compositor.
     pub fn send_key(&self, keycode: u32, pressed: bool) {
-        let _ = self.command_sender.send(WaylandCommand::KeyboardKey { keycode, pressed });
+        self.send_command(WaylandCommand::KeyboardKey { keycode, pressed });
     }
 
     /// Forward a pointer motion event to the sub-compositor.
     pub fn send_pointer_motion(&self, x: f64, y: f64) {
-        let _ = self.command_sender.send(WaylandCommand::PointerMotion { x, y });
+        self.send_command(WaylandCommand::PointerMotion { x, y });
     }
 
-    pub fn send_pointer_relative_motion(&self, dx: f64, dy: f64) {
-        let _ = self
-            .command_sender
-            .send(WaylandCommand::PointerRelativeMotion { dx, dy });
+    /// Accumulate relative pointer deltas without locking `LotusWaylandServer` where possible.
+    pub fn push_relative_motion(&self, dx: f64, dy: f64, now_ns: u64) {
+        let sens = input_pipe::mouse_sensitivity();
+        self.relative_acc.push_delta(dx * sens, dy * sens, now_ns);
+        if !self.relative_acc.latch_only_vsync() {
+            self.command_ping.ping();
+        }
     }
 
     /// Forward a pointer button event to the sub-compositor.
     pub fn send_pointer_button(&self, button: u32, pressed: bool) {
-        let _ = self.command_sender.send(WaylandCommand::PointerButton { button, pressed });
+        self.send_command(WaylandCommand::PointerButton { button, pressed });
     }
 
     /// Forward a pointer scroll/axis event to the sub-compositor.
@@ -1812,7 +2610,7 @@ impl LotusWaylandServer {
         v120_vertical: Option<i32>,
         wheel: bool,
     ) {
-        let _ = self.command_sender.send(WaylandCommand::PointerAxis {
+        self.send_command(WaylandCommand::PointerAxis {
             horizontal,
             vertical,
             v120_horizontal,
@@ -1823,12 +2621,23 @@ impl LotusWaylandServer {
 
     /// Resize the sub-compositor's target window geometry.
     pub fn send_resize(&self, width: u32, height: u32) {
-        let _ = self.command_sender.send(WaylandCommand::Resize { width, height });
+        self.send_command(WaylandCommand::Resize { width, height });
     }
 
-    /// Notify client frame callbacks that a frame has presented to the screen.
+    /// Notify client frame callbacks immediately that a frame has presented to the screen.
     pub fn notify_frame_done(&self, timestamp_ms: u32) {
-        let _ = self.command_sender.send(WaylandCommand::FrameDone { timestamp_ms });
+        self.send_command(WaylandCommand::FrameDone { timestamp_ms });
+    }
+
+    /// Schedule JIT `FrameDone` release at `release_at_ns` (`CLOCK_MONOTONIC`).
+    pub fn schedule_frame_done(&self, release_at_ns: u64) {
+        self.send_command(WaylandCommand::ScheduleFrameDone { release_at_ns });
+    }
+
+    /// Free pins older than the scanned-out frame. Queued before FrameDone so
+    /// a missed flip still leaves the client one buffer to draw into.
+    pub fn release_retired_holds(&self) {
+        self.send_command(WaylandCommand::ReleaseRetiredHolds);
     }
 
     /// Keep nested `wl_output` refresh rate matched to the host monitor.
@@ -1836,13 +2645,13 @@ impl LotusWaylandServer {
         let millihertz = millihertz.max(1);
         let prev = self.refresh_rate_millihertz.swap(millihertz, Ordering::SeqCst);
         if prev != millihertz {
-            let _ = self.command_sender.send(WaylandCommand::SetOutputRefresh { millihertz });
+            self.send_command(WaylandCommand::SetOutputRefresh { millihertz });
         }
     }
 
     /// Release previous buffer reference so client can reuse the swapchain image.
     pub fn release_previous_buffer(&self) {
-        let _ = self.command_sender.send(WaylandCommand::ReleasePreviousBuffer);
+        self.send_command(WaylandCommand::ReleasePreviousBuffer);
     }
 
     /// Get active X11 display number if nested Xwayland is running.
@@ -1996,5 +2805,81 @@ pub fn winit_key_to_evdev(key: winit::keyboard::KeyCode) -> u32 {
         KeyCode::Insert => 110,
         KeyCode::Delete => 111,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_tracker() -> (
+        PrimaryExitTracker,
+        Arc<ParkingMutex<std::collections::HashMap<u32, String>>>,
+        Arc<ParkingMutex<std::collections::HashSet<u32>>>,
+    ) {
+        let panes = Arc::new(ParkingMutex::new(vec![PaneRegistration {
+            pane_id: "game_surface".to_string(),
+            is_primary: true,
+            follow_dock: false,
+            configured_client_size: None,
+            target_size: (1920, 1080),
+            last_configured_size: Arc::new(ParkingMutex::new((0, 0))),
+            slot: Arc::new(ParkingMutex::new(ExternalSurfaceSlot::default())),
+            child_pid: None,
+            surface_id: Arc::new(AtomicU32::new(u32::MAX)),
+            active_surface_id: Arc::new(AtomicU32::new(u32::MAX)),
+            shm_texture: Arc::new(ParkingMutex::new(None)),
+        }]));
+        let s2p = Arc::new(ParkingMutex::new(std::collections::HashMap::new()));
+        let splash = Arc::new(ParkingMutex::new(std::collections::HashSet::new()));
+        let tracker = PrimaryExitTracker::new(
+            "test-win".to_string(),
+            panes,
+            s2p.clone(),
+            splash.clone(),
+        );
+        (tracker, s2p, splash)
+    }
+
+    #[test]
+    fn centered_rect_in_output_centers_and_clamps() {
+        assert_eq!(centered_rect_in_output(1920, 1080, 600, 300), (660, 390, 600, 300));
+        assert_eq!(centered_rect_in_output(1280, 720, 640, 360), (320, 180, 640, 360));
+        assert_eq!(centered_rect_in_output(1280, 720, 2560, 1440), (0, 0, 1280, 720));
+    }
+
+    #[test]
+    fn exit_tracker_blocks_exit_while_pgroup_alive_and_on_splash_unmap() {
+        let (tracker, s2p, splash) = make_test_tracker();
+        let t0 = std::time::Instant::now();
+        let grace = Duration::from_millis(PRIMARY_EXIT_GRACE_MS);
+
+        // Splash maps and unmaps before game starts: must never arm exit.
+        s2p.lock().insert(10, "game_surface".to_string());
+        splash.lock().insert(10);
+        assert_eq!(tracker.count_managed_primary_surfaces(), 0);
+        tracker.on_surface_closed("game_surface", 10);
+        assert!(!tracker.should_exit_after_grace(t0 + Duration::from_secs(5), grace));
+
+        // Managed launcher maps and presents, then unmaps while process group is still alive.
+        tracker.set_primary_group_alive(true);
+        s2p.lock().insert(20, "game_surface".to_string());
+        tracker.note_primary_presented();
+        assert_eq!(tracker.count_managed_primary_surfaces(), 1);
+        tracker.on_surface_closed("game_surface", 20);
+        assert_eq!(tracker.count_managed_primary_surfaces(), 0);
+        assert!(!tracker.should_exit_after_grace(t0 + Duration::from_secs(10), grace));
+
+        // Process group exits: must wait the 1.5s grace period before firing exit.
+        tracker.set_primary_group_alive(false);
+        assert!(!tracker.should_exit_after_grace(t0, grace));
+        assert!(!tracker.should_exit_after_grace(t0 + Duration::from_millis(1400), grace));
+
+        // If a new managed game surface appears before 1.5s, the grace timer resets.
+        s2p.lock().insert(30, "game_surface".to_string());
+        assert!(!tracker.should_exit_after_grace(t0 + Duration::from_millis(1600), grace));
+        tracker.on_surface_closed_at("game_surface", 30, t0 + Duration::from_millis(1800));
+        assert!(!tracker.should_exit_after_grace(t0 + Duration::from_millis(2000), grace));
+        assert!(tracker.should_exit_after_grace(t0 + Duration::from_millis(3600), grace));
     }
 }

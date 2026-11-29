@@ -2,6 +2,8 @@ pub mod compositor;
 #[cfg(target_os = "linux")]
 pub mod fsr1;
 #[cfg(target_os = "linux")]
+pub mod game_activity;
+#[cfg(target_os = "linux")]
 pub mod anime4k;
 pub mod pane_context;
 #[cfg(target_os = "linux")]
@@ -13,7 +15,8 @@ pub mod webgl_broker;
 
 pub use compositor::{
     ack_presented_scene, atrium_host_present, blit_scene_to_window, composite_panes_to_scene,
-    ensure_textures, scene_needs_present, CompositeRemoteResult,
+    ensure_textures, promote_vsync_sample_fence, retire_fence_signaled, scene_needs_present,
+    take_present_held, CompositeRemoteResult,
 };
 #[cfg(target_os = "linux")]
 pub use compositor::wait_retired_sample_fence;

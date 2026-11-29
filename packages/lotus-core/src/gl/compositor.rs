@@ -1,7 +1,22 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use glow::HasContext;
 use servo::RenderingContext;
 use crate::window::WindowInstance;
+
+/// Host present counter for A-SGSR temporal perceptual noise (`u_frame_idx`).
+#[cfg(target_os = "linux")]
+static ASGSR_FRAME_IDX: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+fn asgsr_bump_frame_idx() -> i32 {
+    ASGSR_FRAME_IDX.fetch_add(1, AtomicOrdering::Relaxed) as i32
+}
+
+#[cfg(target_os = "linux")]
+fn asgsr_current_frame_idx() -> i32 {
+    ASGSR_FRAME_IDX.load(AtomicOrdering::Relaxed) as i32
+}
 
 pub fn ensure_textures(instance: &mut WindowInstance, active_w: u32, active_h: u32) {
     let current_safe_size = winit::dpi::PhysicalSize::new(active_w, active_h);
@@ -41,6 +56,7 @@ pub fn ensure_textures(instance: &mut WindowInstance, active_w: u32, active_h: u
 }
 
 /// Remote pull results for one composite pass.
+#[derive(Default)]
 pub struct CompositeRemoteResult {
     /// Remotes that consumed a new SHM frame (host vsync pull loop).
     pub remotes_with_new_frames: Vec<String>,
@@ -123,6 +139,7 @@ pub fn ack_presented_scene(
     #[cfg(target_os = "linux")]
     {
         instance.overlay_dirty = false;
+        instance.scene_ready_for_swap = false;
     }
     instance.last_presented_window_size = Some(window_size);
     for pane in instance.panes.values_mut() {
@@ -243,6 +260,7 @@ fn draw_pane_texture_ext(
     opaque: bool,
     src_buf: Option<(u32, u32)>,
     upscale: crate::window::HostUpscale,
+    sharpen: bool,
 ) {
     draw_pane_texture_ext_clipped(
         instance,
@@ -261,6 +279,7 @@ fn draw_pane_texture_ext(
         opaque,
         src_buf,
         upscale,
+        sharpen,
     );
 }
 
@@ -288,12 +307,15 @@ fn draw_pane_texture_ext_clipped(
     opaque: bool,
     src_buf: Option<(u32, u32)>,
     upscale: crate::window::HostUpscale,
+    sharpen: bool,
 ) {
     #[cfg(target_os = "linux")]
-    let want_rcas =
-        crate::window::host_sharpen_rcas() && instance.fsr1_rcas_program.is_some();
+    let want_rcas = sharpen && instance.fsr1_rcas_program.is_some();
     #[cfg(not(target_os = "linux"))]
-    let want_rcas = false;
+    let want_rcas = {
+        let _ = sharpen;
+        false
+    };
 
     #[cfg(target_os = "linux")]
     if want_rcas && upscale != crate::window::HostUpscale::Anime4k {
@@ -775,6 +797,40 @@ fn draw_upscale_pass(
                     }
                     (bilinear.0, bilinear.1, bilinear.2, bilinear.3, None, None)
                 }
+            } else if do_upscale && upscale == crate::window::HostUpscale::Asgsr && use_oes {
+                if let Some(p) = instance.asgsr_program_oes {
+                    (
+                        Some(p),
+                        instance.u_asgsr_oes_size_loc.as_ref(),
+                        instance.u_asgsr_oes_radius_loc.as_ref(),
+                        instance.u_asgsr_oes_flip_loc.as_ref(),
+                        instance.u_asgsr_oes_texel_loc.as_ref(),
+                        instance.u_asgsr_oes_src_loc.as_ref(),
+                    )
+                } else {
+                    (bilinear.0, bilinear.1, bilinear.2, bilinear.3, None, None)
+                }
+            } else if do_upscale && upscale == crate::window::HostUpscale::Asgsr {
+                if let Some(p) = instance.asgsr_program {
+                    (
+                        Some(p),
+                        instance.u_asgsr_size_loc.as_ref(),
+                        instance.u_asgsr_radius_loc.as_ref(),
+                        instance.u_asgsr_flip_loc.as_ref(),
+                        instance.u_asgsr_texel_loc.as_ref(),
+                        instance.u_asgsr_src_loc.as_ref(),
+                    )
+                } else {
+                    use std::sync::atomic::{AtomicBool, Ordering};
+                    static WARNED_MISSING_ASGSR: AtomicBool = AtomicBool::new(false);
+                    if !WARNED_MISSING_ASGSR.swap(true, Ordering::Relaxed) {
+                        log::warn!(
+                            "[lotus-upscale] A-SGSR selected but program missing (oes={}) — bilinear fallback",
+                            use_oes
+                        );
+                    }
+                    (bilinear.0, bilinear.1, bilinear.2, bilinear.3, None, None)
+                }
             } else {
                 (bilinear.0, bilinear.1, bilinear.2, bilinear.3, None, None)
             };
@@ -829,6 +885,78 @@ fn draw_upscale_pass(
                             0
                         },
                     );
+                } else if do_upscale && upscale == crate::window::HostUpscale::Asgsr {
+                    let sw = sw.max(1) as f32;
+                    let sh = sh.max(1) as f32;
+                    instance.gl.uniform_2_f32(texel_loc, 1.0 / sw, 1.0 / sh);
+                    instance.gl.uniform_2_f32(src_loc, sw, sh);
+                    let (
+                        floor_loc,
+                        ceil_loc,
+                        diag_loc,
+                        dither_loc,
+                        tangent_loc,
+                        bite_loc,
+                        noise_en_loc,
+                        noise_amp_loc,
+                        frame_loc,
+                    ) = if use_oes {
+                        (
+                            instance.u_asgsr_oes_var_floor_loc.as_ref(),
+                            instance.u_asgsr_oes_var_ceil_loc.as_ref(),
+                            instance.u_asgsr_oes_diag_loc.as_ref(),
+                            instance.u_asgsr_oes_dither_loc.as_ref(),
+                            instance.u_asgsr_oes_tangent_loc.as_ref(),
+                            instance.u_asgsr_oes_edge_sharp_loc.as_ref(),
+                            instance.u_asgsr_oes_noise_enable_loc.as_ref(),
+                            instance.u_asgsr_oes_noise_amp_loc.as_ref(),
+                            instance.u_asgsr_oes_frame_idx_loc.as_ref(),
+                        )
+                    } else {
+                        (
+                            instance.u_asgsr_var_floor_loc.as_ref(),
+                            instance.u_asgsr_var_ceil_loc.as_ref(),
+                            instance.u_asgsr_diag_loc.as_ref(),
+                            instance.u_asgsr_dither_loc.as_ref(),
+                            instance.u_asgsr_tangent_loc.as_ref(),
+                            instance.u_asgsr_edge_sharp_loc.as_ref(),
+                            instance.u_asgsr_noise_enable_loc.as_ref(),
+                            instance.u_asgsr_noise_amp_loc.as_ref(),
+                            instance.u_asgsr_frame_idx_loc.as_ref(),
+                        )
+                    };
+                    instance
+                        .gl
+                        .uniform_1_f32(floor_loc, crate::window::asgsr_variance_floor());
+                    instance
+                        .gl
+                        .uniform_1_f32(ceil_loc, crate::window::asgsr_variance_ceil());
+                    instance
+                        .gl
+                        .uniform_1_f32(diag_loc, crate::window::asgsr_diag_weight());
+                    instance
+                        .gl
+                        .uniform_1_f32(dither_loc, crate::window::asgsr_dither_amp());
+                    instance
+                        .gl
+                        .uniform_1_f32(tangent_loc, crate::window::asgsr_tangent_shift());
+                    instance
+                        .gl
+                        .uniform_1_f32(bite_loc, crate::window::asgsr_edge_sharpness());
+                    instance.gl.uniform_1_i32(
+                        noise_en_loc,
+                        if crate::window::asgsr_perceptual_noise() {
+                            1
+                        } else {
+                            0
+                        },
+                    );
+                    instance
+                        .gl
+                        .uniform_1_f32(noise_amp_loc, crate::window::asgsr_perceptual_noise_amp());
+                    instance
+                        .gl
+                        .uniform_1_i32(frame_loc, asgsr_current_frame_idx());
                 }
             }
             #[cfg(not(target_os = "linux"))]
@@ -971,10 +1099,17 @@ pub fn composite_panes_to_scene(
             let cfg = crate::window::host_upscale_config();
             let need = matches!(
                 cfg.mode,
-                crate::window::HostUpscale::Sgsr | crate::window::HostUpscale::Fsr1 | crate::window::HostUpscale::Anime4k
+                crate::window::HostUpscale::Sgsr
+                    | crate::window::HostUpscale::Asgsr
+                    | crate::window::HostUpscale::Fsr1
+                    | crate::window::HostUpscale::Anime4k
             ) || cfg.sharpen_rcas;
             if need {
                 instance.ensure_host_upscale_shaders();
+            }
+            // Advance A-SGSR temporal noise once per host composite frame.
+            if cfg.mode == crate::window::HostUpscale::Asgsr {
+                let _ = asgsr_bump_frame_idx();
             }
         }
 
@@ -990,6 +1125,17 @@ pub fn composite_panes_to_scene(
         });
 
         for id in sorted_ids {
+            #[cfg(target_os = "linux")]
+            struct ExternalPopupDraw {
+                tex: glow::NativeTexture,
+                target: u32,
+                flip_y: i32,
+                x: i32,
+                y: i32,
+                buf_w: u32,
+                buf_h: u32,
+            }
+
             enum DrawPlan {
                 Skip,
                 Remote { tex: glow::NativeTexture },
@@ -1000,10 +1146,16 @@ pub fn composite_panes_to_scene(
                     tex: glow::NativeTexture,
                     target: u32,
                     flip_y: i32,
+                    y_inverted: bool,
+                    is_primary: bool,
+                    frame_counter: u64,
                     buf_w: u32,
                     buf_h: u32,
                     opaque: bool,
                     upscale: crate::window::HostUpscale,
+                    sharpen: bool,
+                    center_in_output: Option<(u32, u32)>,
+                    popups: Vec<ExternalPopupDraw>,
                 },
             }
 
@@ -1065,21 +1217,53 @@ pub fn composite_panes_to_scene(
                             .primary_game_pane
                             .as_ref()
                             .is_some_and(|pid| pid == &pane.id);
+                        let centered = guard.center_in_output;
+                        let popups = if guard.popups.is_empty() {
+                            Vec::new()
+                        } else {
+                            guard
+                                .popups
+                                .iter()
+                                .filter_map(|p| {
+                                    let ptex = p.texture?;
+                                    if p.width == 0 || p.height == 0 {
+                                        return None;
+                                    }
+                                    Some(ExternalPopupDraw {
+                                        tex: glow::NativeTexture(ptex.0),
+                                        target: p.target,
+                                        flip_y: if p.y_inverted { 0 } else { 1 },
+                                        x: p.x,
+                                        y: p.y,
+                                        buf_w: p.width,
+                                        buf_h: p.height,
+                                    })
+                                })
+                                .collect()
+                        };
                         DrawPlan::ExternalSurface {
                             tex: glow::NativeTexture(tex.0),
                             target: guard.target,
                             flip_y: if guard.y_inverted { 0 } else { 1 },
+                            y_inverted: guard.y_inverted,
+                            is_primary,
+                            frame_counter: guard.frame_counter,
                             buf_w: guard.width.max(1),
                             buf_h: guard.height.max(1),
-                            // Opaque primary blit in game mode — no blend tax.
-                            opaque: instance.game_mode && is_primary,
-                            upscale: if pane.external_client_upscale_sgsr {
+                            // Opaque primary blit in game mode — no blend tax (unless centered splash).
+                            opaque: instance.game_mode && is_primary && centered.is_none(),
+                            upscale: if centered.is_some() {
+                                crate::window::HostUpscale::Off
+                            } else if pane.external_client_upscale_sgsr {
                                 crate::window::HostUpscale::Sgsr
                             } else if is_primary {
                                 crate::window::host_upscale()
                             } else {
                                 crate::window::HostUpscale::Off
                             },
+                            sharpen: is_primary && centered.is_none() && crate::window::host_sharpen_rcas(),
+                            center_in_output: centered,
+                            popups,
                         }
                     } else {
                         DrawPlan::Skip
@@ -1249,35 +1433,67 @@ pub fn composite_panes_to_scene(
                     tex,
                     target,
                     flip_y,
+                    y_inverted,
+                    is_primary,
+                    frame_counter,
                     buf_w,
                     buf_h,
                     opaque,
                     upscale,
+                    sharpen,
+                    center_in_output,
+                    popups,
                 } => {
-                    // Contain-fit: scale the client buffer down to fully fit the pane
-                    // (game letterbox + Discord drawer). Never crop / spill past bounds.
-                    let pw = layout_pw.max(1) as f32;
-                    let ph = layout_ph.max(1) as f32;
-                    let bw = buf_w as f32;
-                    let bh = buf_h as f32;
-                    let pane_ar = pw / ph;
-                    let buf_ar = bw / bh;
-                    let (dx, dy, dw, dh) = if (pane_ar - buf_ar).abs() < 0.02 {
-                        (layout_px, layout_py, layout_pw, layout_ph)
-                    } else if buf_ar > pane_ar {
-                        let dh = (pw / buf_ar).round().max(1.0) as i32;
-                        let dy = layout_py + (layout_ph - dh) / 2;
-                        (layout_px, dy, layout_pw, dh)
+                    let (dx, dy, dw, dh) = if let Some((out_w, out_h)) = center_in_output {
+                        // Splash / override-redirect window: fit virtual output into the pane,
+                        // then draw the surface centered at its proportional size inside it.
+                        let pw = layout_pw.max(1) as f32;
+                        let ph = layout_ph.max(1) as f32;
+                        let pane_ar = pw / ph;
+                        let out_ar = out_w.max(1) as f32 / out_h.max(1) as f32;
+                        let (ox, oy, ow, oh) = if (pane_ar - out_ar).abs() < 0.02 {
+                            (layout_px, layout_py, layout_pw, layout_ph)
+                        } else if out_ar > pane_ar {
+                            let oh = (pw / out_ar).round().max(1.0) as i32;
+                            let oy = layout_py + (layout_ph - oh) / 2;
+                            (layout_px, oy, layout_pw, oh)
+                        } else {
+                            let ow = (ph * out_ar).round().max(1.0) as i32;
+                            let ox = layout_px + (layout_pw - ow) / 2;
+                            (ox, layout_py, ow, layout_ph)
+                        };
+                        let sx = ow as f32 / out_w.max(1) as f32;
+                        let sy = oh as f32 / out_h.max(1) as f32;
+                        let dw = ((buf_w as f32 * sx).round() as i32).clamp(1, ow);
+                        let dh = ((buf_h as f32 * sy).round() as i32).clamp(1, oh);
+                        let dx = ox + (ow - dw) / 2;
+                        let dy = oy + (oh - dh) / 2;
+                        (dx, dy, dw, dh)
                     } else {
-                        let dw = (ph * buf_ar).round().max(1.0) as i32;
-                        let dx = layout_px + (layout_pw - dw) / 2;
-                        (dx, layout_py, dw, layout_ph)
+                        // Contain-fit: scale the client buffer down to fully fit the pane
+                        // (game letterbox + Discord drawer). Never crop / spill past bounds.
+                        let pw = layout_pw.max(1) as f32;
+                        let ph = layout_ph.max(1) as f32;
+                        let bw = buf_w as f32;
+                        let bh = buf_h as f32;
+                        let pane_ar = pw / ph;
+                        let buf_ar = bw / bh;
+                        if (pane_ar - buf_ar).abs() < 0.02 {
+                            (layout_px, layout_py, layout_pw, layout_ph)
+                        } else if buf_ar > pane_ar {
+                            let dh = (pw / buf_ar).round().max(1.0) as i32;
+                            let dy = layout_py + (layout_ph - dh) / 2;
+                            (layout_px, dy, layout_pw, dh)
+                        } else {
+                            let dw = (ph * buf_ar).round().max(1.0) as i32;
+                            let dx = layout_px + (layout_pw - dw) / 2;
+                            (dx, layout_py, dw, layout_ph)
+                        }
                     };
                     // Always feed buffer size when an upscaler is selected so EASU/SGSR
                     // actually run. The old `dw > buf+1` gate silently fell back to
                     // bilinear whenever nest size ≈ Fill pane (e.g. absorbed 900p host),
                     // so Off vs FSR1 looked identical.
-                    let sharpen = crate::window::host_sharpen_rcas();
                     let src_buf = if upscale != crate::window::HostUpscale::Off || sharpen {
                         Some((buf_w, buf_h))
                     } else {
@@ -1292,6 +1508,7 @@ pub fn composite_panes_to_scene(
                             crate::window::HostUpscale::Sgsr => 1,
                             crate::window::HostUpscale::Fsr1 => 2,
                             crate::window::HostUpscale::Anime4k => 3,
+                            crate::window::HostUpscale::Asgsr => 4,
                         };
                         let sig = (mode_bits << 48)
                             | ((sharpen as u64) << 40)
@@ -1322,6 +1539,13 @@ pub fn composite_panes_to_scene(
                                         "sgsr+rcas"
                                     } else {
                                         "sgsr"
+                                    }
+                                }
+                                crate::window::HostUpscale::Asgsr => {
+                                    if sharpen {
+                                        "asgsr+rcas"
+                                    } else {
+                                        "asgsr"
                                     }
                                 }
                                 crate::window::HostUpscale::Off => {
@@ -1358,7 +1582,60 @@ pub fn composite_panes_to_scene(
                         opaque,
                         src_buf,
                         upscale,
+                        sharpen,
                     );
+                    if is_primary {
+                        let comp_vs = instance.comp_vs;
+                        let comp_vao = instance.comp_vao;
+                        let scene_fbo = instance.scene_fbo;
+                        instance.game_activity_probe.maybe_capture(
+                            &instance.gl,
+                            comp_vs,
+                            comp_vao,
+                            scene_fbo,
+                            tex,
+                            target,
+                            y_inverted,
+                            frame_counter,
+                        );
+                    }
+                    if !popups.is_empty() {
+                        let sx = dw as f32 / buf_w.max(1) as f32;
+                        let sy = dh as f32 / buf_h.max(1) as f32;
+                        for popup in popups {
+                            let (px_gl, py_gl, pw_gl, ph_gl) = popup_gl_rect(
+                                dx,
+                                dy,
+                                dh,
+                                sx,
+                                sy,
+                                popup.x,
+                                popup.y,
+                                popup.buf_w,
+                                popup.buf_h,
+                            );
+                            draw_upscale_pass(
+                                instance,
+                                popup.tex,
+                                popup.target,
+                                px_gl,
+                                py_gl,
+                                pw_gl,
+                                ph_gl,
+                                0,
+                                0,
+                                active_w as i32,
+                                active_h as i32,
+                                scale_factor,
+                                popup.flip_y,
+                                false,
+                                None,
+                                crate::window::HostUpscale::Off,
+                                false,
+                                0.0,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1370,9 +1647,7 @@ pub fn composite_panes_to_scene(
         // fence after it, then flush, so a later present can prove that sample
         // finished before the buffer is handed back.
         #[cfg(target_os = "linux")]
-        if instance.pacing_policy == crate::pacing::PacingPolicy::FixedVsyncLocked
-            && instance.nested_compositor.is_some()
-        {
+        if instance.nested_compositor.is_some() {
             mark_vsync_sample_fence(&instance.gl);
         }
         instance.gl.flush();
@@ -1438,7 +1713,26 @@ thread_local! {
         const { std::cell::Cell::new((None, None)) };
 }
 
+static RETIRE_FENCE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static PRESENT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Last retire sample has finished. Wayland-thread eviction reads this so a
+/// buffer older than the one on screen is not returned while the GPU still samples it.
+pub fn retire_fence_signaled() -> bool {
+    RETIRE_FENCE_OK.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Composite finished after the vblank deadline. The swap was not submitted.
+/// The caller sends FrameDone only after releasing already-retired pins.
+pub fn take_present_held() -> bool {
+    PRESENT_HELD.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// Insert a fence after the composite that sampled the current client buffer.
+///
+/// Only updates `current_fence` (`.1`), leaving `retired_fence` (`.0`) intact
+/// so deferred/re-composited redraws before a real swap never clobber the
+/// previously swapped frame's retire fence.
 #[cfg(target_os = "linux")]
 pub fn mark_vsync_sample_fence(gl: &glow::Context) {
     let fence = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok() };
@@ -1446,12 +1740,30 @@ pub fn mark_vsync_sample_fence(gl: &glow::Context) {
         return;
     };
     VSYNC_SAMPLE_FENCES.with(|slot| {
-        let (older, newer) = slot.get();
-        if let Some(older) = older {
-            unsafe { gl.delete_sync(older) };
+        let (retired, current) = slot.get();
+        if let Some(current) = current {
+            unsafe { gl.delete_sync(current) };
         }
-        slot.set((newer, Some(fence)));
+        slot.set((retired, Some(fence)));
     });
+}
+
+/// Promote `current_fence` to `retired_fence` after a real `eglSwapBuffers`.
+///
+/// Must be called unconditionally on `swapped == true` (even if
+/// `wait_retired_sample_fence` timed out) so a transient GPU timeout never
+/// freezes the retire-fence state machine.
+#[cfg(target_os = "linux")]
+pub fn promote_vsync_sample_fence(gl: &glow::Context) {
+    let has_retired = VSYNC_SAMPLE_FENCES.with(|slot| {
+        let (retired, current) = slot.get();
+        if let Some(retired) = retired {
+            unsafe { gl.delete_sync(retired) };
+        }
+        slot.set((current, None));
+        current.is_some()
+    });
+    RETIRE_FENCE_OK.store(!has_retired, std::sync::atomic::Ordering::Release);
 }
 
 /// Wait until the previous client-buffer sample has retired.
@@ -1462,6 +1774,7 @@ pub fn mark_vsync_sample_fence(gl: &glow::Context) {
 pub fn wait_retired_sample_fence(gl: &glow::Context) -> bool {
     let fence = VSYNC_SAMPLE_FENCES.with(|slot| slot.get().0);
     let Some(fence) = fence.filter(|fence| !fence.0.is_null()) else {
+        RETIRE_FENCE_OK.store(true, std::sync::atomic::Ordering::Release);
         return true;
     };
     const TIMEOUT_NS: i32 = 50_000_000;
@@ -1469,6 +1782,9 @@ pub fn wait_retired_sample_fence(gl: &glow::Context) -> bool {
         gl.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, TIMEOUT_NS)
     };
     let signaled = status == glow::ALREADY_SIGNALED || status == glow::CONDITION_SATISFIED;
+    if signaled {
+        RETIRE_FENCE_OK.store(true, std::sync::atomic::Ordering::Release);
+    }
     if !signaled {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1523,13 +1839,8 @@ pub fn atrium_host_present(instance: &WindowInstance) -> bool {
         let mut gate_ms = 0.0f32;
         let mut phase_err_ms = 0.0f32;
         let mut phase_slips = 0u64;
-        // SoftFifo must stay armed under the overlay while the nest is GameActive —
-        // gating only on game_mode free-ran presents at panel Hz (60→120) when chrome
-        // opened. Pad Nav is coalesced + WaitUntil-waking, so gate defer is safe again.
-        let soft_fifo_enforce = soft_fifo
-            && (instance.game_mode
-                || crate::pacing::present_activity(instance)
-                    == crate::pacing::PresentActivity::GameActive);
+        // Unified SoftFifo enforcement (matches about_to_wait & RedrawRequested).
+        let soft_fifo_enforce = crate::pacing::soft_fifo_enforced(instance);
         if soft_fifo_enforce {
             let mut pacer_guard = SOFT_PACER.lock().unwrap_or_else(|e| e.into_inner());
             let pacer = pacer_guard.get_or_insert_with(|| crate::pacing::SoftFifoPacer::new(period_ns));
@@ -1537,6 +1848,19 @@ pub fn atrium_host_present(instance: &WindowInstance) -> bool {
             phase_err_ms = pacer.last_phase_err_ns as f32 / 1_000_000.0;
             phase_slips = pacer.phase_slips;
             match pacer.wait_for_swap_slot() {
+                crate::pacing::SoftFifoWait::Missed => {
+                    if pacing_diag {
+                        static MISS_LOG: AtomicU64 = AtomicU64::new(0);
+                        let n = MISS_LOG.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 20 || n % 30 == 0 {
+                            crate::app::nest_host_diag_pub(&format!(
+                                "soft_fifo missed vblank #{n} (present held, slips={phase_slips})"
+                            ));
+                        }
+                    }
+                    PRESENT_HELD.store(true, std::sync::atomic::Ordering::Release);
+                    return false;
+                }
                 crate::pacing::SoftFifoWait::Deferred { remaining_ms } => {
                     // Too early — leave the grid alone. WaitUntil + gate-due redraw
                     // will present on cadence; flipping now free-runs the host.
@@ -1793,4 +2117,43 @@ fn record_present_stats(instance: &WindowInstance, present_dt_ms: f32) {
         guard.rolling_frametimes.remove(0);
     }
     guard.stats_updated = true;
+}
+
+/// Convert top-down pane-local Wayland popup coords `(popup_x, popup_y, popup_w, popup_h)`
+/// into bottom-up GL scene coordinates `(px_gl, py_gl, pw_gl, ph_gl)` inside `(dx, dy, dw, dh)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn popup_gl_rect(
+    dx: i32,
+    dy: i32,
+    dh: i32,
+    sx: f32,
+    sy: f32,
+    popup_x: i32,
+    popup_y: i32,
+    popup_w: u32,
+    popup_h: u32,
+) -> (i32, i32, i32, i32) {
+    let pw_gl = (popup_w as f32 * sx).round().max(1.0) as i32;
+    let ph_gl = (popup_h as f32 * sy).round().max(1.0) as i32;
+    let px_gl = dx + (popup_x as f32 * sx).round() as i32;
+    let py_gl = dy + dh - ((popup_y as f32 + popup_h as f32) * sy).round() as i32;
+    (px_gl, py_gl, pw_gl, ph_gl)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::popup_gl_rect;
+
+    #[test]
+    fn popup_gl_rect_matches_top_down_wayland_coords() {
+        // 1:1 scale, parent pane at GL (100, 50) height 600.
+        // Top-left popup at (0, 0) size 200x100 sits at GL top: y = 50 + 600 - 100 = 550.
+        assert_eq!(popup_gl_rect(100, 50, 600, 1.0, 1.0, 0, 0, 200, 100), (100, 550, 200, 100));
+
+        // Bottom-most popup at (40, 500) size 160x100 sits at GL bottom: y = 50 + 600 - 600 = 50.
+        assert_eq!(popup_gl_rect(100, 50, 600, 1.0, 1.0, 40, 500, 160, 100), (140, 50, 160, 100));
+
+        // 1.5x physical scaling inside pane
+        assert_eq!(popup_gl_rect(20, 10, 900, 1.5, 1.5, 100, 200, 120, 80), (170, 490, 180, 120));
+    }
 }

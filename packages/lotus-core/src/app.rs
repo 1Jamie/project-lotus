@@ -327,6 +327,13 @@ pub enum EngineCommand {
         window_id: String,
         config_json: String,
     },
+    /// Enable/disable the low-res 32x18 primary game-surface activity probe.
+    #[cfg(target_os = "linux")]
+    SetGameActivityProbe {
+        window_id: String,
+        enabled: bool,
+        interval_ms: Option<u32>,
+    },
     #[cfg(target_os = "linux")]
     RegisterHostHotkey {
         window_id: String,
@@ -551,7 +558,9 @@ impl LotusApp {
         let Some(pane) = instance.panes.get(pane_id) else {
             return;
         };
-        if let Some(ref ws) = pane.external_wayland_server {
+        if let Some(ref input) = pane.external_wayland_input {
+            input.send_keyboard_to_pane(pane_id, keycode, pressed);
+        } else if let Some(ref ws) = pane.external_wayland_server {
             ws.lock()
                 .send_keyboard_to_pane(pane_id, keycode, pressed);
         }
@@ -800,14 +809,20 @@ fn winit_mouse_button_evdev(button: winit::event::MouseButton) -> u32 {
 /// Kill nested Proton/Discord children, then tear down the nested compositor.
 #[cfg(target_os = "linux")]
 fn nest_teardown_window(instance: &mut WindowInstance) {
+    let _ = instance.rendering_context.make_current();
+    instance.game_activity_probe.destroy(&instance.gl);
+    crate::evdev_mouse::set_capture_active(false);
+    crate::evdev_mouse::set_target(None);
     // Children first while the nested display is still alive.
     for pane in instance.panes.values_mut() {
         if let Some(pid) = pane.external_child_pid.take() {
             crate::window::terminate_external_child(pid);
         }
+        pane.external_wayland_input = None;
         pane.external_wayland_server = None;
         pane.external_surface_slot = None;
     }
+    instance.wayland_input = None;
     if instance.nested_compositor.take().is_some() {
         info!("[lotus-nest] nested compositor dropped");
     }
@@ -853,6 +868,77 @@ fn nest_set_pane_visible(instance: &mut WindowInstance, pane_id: &str, visible: 
     }
     instance.force_scene_repaint = true;
     instance.window.request_redraw();
+}
+
+/// Paint one Servo pane into its offscreen FBO if `needs_repaint` is set.
+/// Returns `true` when a new frame was painted.
+unsafe fn paint_servo_pane(p: &mut PaneInstance, gl: &glow::Context) -> bool {
+    if !p.needs_repaint {
+        return false;
+    }
+    if let Some(target_size) = p.ready_frame_size {
+        let safe_size = ServoPhysicalSize::new(target_size.width.max(1), target_size.height.max(1));
+        // Stale frame: a newer webview.resize() already moved Webrender/FB past
+        // this ready size. Painting it asserts in webrender or leaves inside_frame.
+        if p.requested_servo_size != safe_size {
+            p.needs_repaint = false;
+            p.needs_repaint_since = None;
+            p.ready_to_repaint.store(true, Ordering::SeqCst);
+            return false;
+        }
+        if p.offscreen_ctx.size() != safe_size {
+            let _ = p.offscreen_ctx.make_current();
+            p.offscreen_ctx.resize(safe_size);
+        }
+    }
+
+    let mut painted = false;
+    let current_size = p.offscreen_ctx.size();
+    if current_size.width > 0 && current_size.height > 0 {
+        if let Some(target_size) = p.ready_frame_size {
+            let safe_size = ServoPhysicalSize::new(target_size.width.max(1), target_size.height.max(1));
+            if current_size != safe_size {
+                p.needs_repaint = false;
+                p.needs_repaint_since = None;
+                p.ready_to_repaint.store(true, Ordering::SeqCst);
+                return false;
+            }
+        }
+        let _ = p.offscreen_ctx.make_current();
+        use glow::HasContext;
+        // Shared window GL (SHM / compositor). Reset unpack so Webrender
+        // Immediate uploads see default pixel-store state.
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+        while gl.get_error() != glow::NO_ERROR {}
+        // Webrender asserts are process-fatal; isolate one bad frame so a
+        // resize race cannot take down the host.
+        let paint_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            p.webview.paint();
+        }));
+        if let Err(payload) = paint_result {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            warn!(
+                "Rust: webview.paint panicked for pane '{}' (size {}x{}): {msg}",
+                p.id, current_size.width, current_size.height
+            );
+        } else {
+            p.first_frame_painted = true;
+            p.frame_seq = p.frame_seq.wrapping_add(1);
+            painted = true;
+        }
+    }
+    p.needs_repaint = false;
+    p.needs_repaint_since = None;
+    // Re-arm after paint so Servo can notify the next frame
+    // (NewFrameReady no longer re-arms — avoids user-event livelock).
+    p.ready_to_repaint.store(true, Ordering::SeqCst);
+    painted
 }
 
 /// Physical rect for overlay resize grips: staged layout + external contain-fit.
@@ -1143,6 +1229,10 @@ fn nest_apply_game_mode(
         instance.host_hotkey_pressed.clear();
     }
     if mode {
+        nest_release_all_external_buttons(instance, instance.window.scale_factor() as f32);
+        // Drop text-input before the game seat is restored. A late commit must
+        // not type into the game, and game mode keeps the wl_keyboard path.
+        nest_set_overlay_text_input(instance, false);
         // Overlay externals (Discord, …) must look unfocused so they emit desktop
         // Notify calls — we mirror those into atrium toasts via the dbus bridge.
         let game_id = instance.primary_game_pane.clone();
@@ -1172,7 +1262,12 @@ fn nest_apply_game_mode(
             nest_set_keyboard_focus(instance, gid);
             if let Some(ref ws) = instance.nested_compositor {
                 // Affirm primary pointer seat (may already be there from overlay).
+                // Second re-arm runs after keyboard focus is queued. A click in the
+                // overlay destroyed the oneshot; Overwatch only recreates it once
+                // the match has keyboard focus again. The earlier pass inside
+                // SetHostGameMode still handles a lock that never left.
                 ws.lock().focus_pane(gid);
+                ws.lock().reactivate_primary_pointer_constraints();
             }
         }
         instance.hover_pane_id = None;
@@ -1211,7 +1306,8 @@ fn nest_apply_game_mode(
                 server.set_pane_activated(id, visible);
             }
         }
-        // Host overlay shoes only — nest game seat untouched.
+        // Host overlay shoes — honestly drop game lock state before releasing grab.
+        instance.game_pointer_constraint_active = false;
         nest_release_host_pointer_grab(instance);
         nest_clear_nested_cursor(instance);
         instance.nested_cursor = None;
@@ -1251,14 +1347,124 @@ fn nest_apply_game_mode(
                         nest_set_keyboard_focus(instance, &pane_id);
                         nest_sync_nested_cursor_for_hover(instance, Some(el), true);
                     } else if let Some(ref ws) = instance.nested_compositor {
-                        ws.lock().reseat_primary_pointer_focus();
+                        ws.lock().clear_pointer_focus();
                     }
                 } else if let Some(ref ws) = instance.nested_compositor {
-                    ws.lock().reseat_primary_pointer_focus();
+                    ws.lock().clear_pointer_focus();
                 }
             } else if let Some(ref id) = instance.hover_pane_id.clone() {
                 nest_set_keyboard_focus(instance, id);
             }
+        }
+        nest_seat_overlay_keyboard_target(instance);
+        nest_set_overlay_text_input(instance, true);
+        if is_gamescope_session() && instance.nested_compositor.is_some() {
+            info!("[lotus-nest] overlay text-input on");
+        }
+    }
+    nest_sync_evdev_mouse_capture(instance);
+}
+
+/// Overlay view with nothing seated yet: the visible non-game client gets the
+/// first text-input commit. A pane the pointer already chose is left alone.
+#[cfg(target_os = "linux")]
+fn nest_seat_overlay_keyboard_target(instance: &mut WindowInstance) {
+    if !instance.active_pane_id.is_empty()
+        && !nest_is_primary_game(instance, &instance.active_pane_id)
+    {
+        return;
+    }
+    let game = instance.primary_game_pane.clone();
+    let target = instance.panes.iter().find_map(|(id, pane)| {
+        let overlay = game.as_deref() != Some(id.as_str())
+            && pane.external_wayland_server.is_some()
+            && (pane.is_visible || pane.pending_visible);
+        overlay.then(|| id.clone())
+    });
+    if let Some(id) = target {
+        nest_set_keyboard_focus(instance, &id);
+    }
+}
+
+/// Gamescope text-input-v3 on the host surface, only while the overlay is up.
+/// Desktop sessions stay untouched so a desktop OSK is not requested.
+#[cfg(target_os = "linux")]
+fn nest_set_overlay_text_input(instance: &WindowInstance, enabled: bool) {
+    if !is_gamescope_session() || instance.nested_compositor.is_none() {
+        return;
+    }
+    instance
+        .window
+        .set_ime_purpose(winit::window::ImePurpose::Terminal);
+    instance.window.set_ime_allowed(enabled);
+    if !enabled {
+        return;
+    }
+    let size = instance.window.inner_size();
+    let y = size.height.saturating_sub(32);
+    instance.window.set_ime_cursor_area(
+        winit::dpi::PhysicalPosition::new(size.width / 2, y),
+        winit::dpi::PhysicalSize::new(8, 24),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn overlay_servo_key(ch: char) -> (servo::Key, servo::Code) {
+    match ch {
+        '\n' | '\r' => (
+            servo::Key::Named(servo::NamedKey::Enter),
+            servo::Code::Enter,
+        ),
+        '\t' => (servo::Key::Named(servo::NamedKey::Tab), servo::Code::Tab),
+        '\u{8}' | '\u{7f}' => (
+            servo::Key::Named(servo::NamedKey::Backspace),
+            servo::Code::Backspace,
+        ),
+        _ => (
+            servo::Key::Character(ch.to_string()),
+            servo::Code::Unidentified,
+        ),
+    }
+}
+
+/// A text-input commit while the overlay is up. Wayland panes get keymap taps.
+/// Servo chrome gets a character key. The game pane is never the target.
+#[cfg(target_os = "linux")]
+fn nest_forward_overlay_text(instance: &mut WindowInstance, text: &str) {
+    if text.is_empty() || !nest_in_overlay_input_mode(instance) {
+        return;
+    }
+    let pane_id = instance.active_pane_id.clone();
+    if pane_id.is_empty() || nest_is_primary_game(instance, &pane_id) {
+        return;
+    }
+    let Some(pane) = instance.panes.get(&pane_id) else {
+        return;
+    };
+    if let Some(ref input) = pane.external_wayland_input {
+        input.send_text_to_pane(&pane_id, text);
+        return;
+    }
+    if let Some(ref ws) = pane.external_wayland_server {
+        ws.lock().send_text_to_pane(&pane_id, text);
+        return;
+    }
+    if pane.is_remote {
+        return;
+    }
+    for ch in text.chars() {
+        let (key, code) = overlay_servo_key(ch);
+        for state in [KeyState::Down, KeyState::Up] {
+            pane.webview
+                .notify_input_event(InputEvent::Keyboard(ServoKeyboardEvent::new_without_event(
+                    state,
+                    key.clone(),
+                    code,
+                    Location::Standard,
+                    Modifiers::empty(),
+                    false,
+                    false,
+                )));
         }
     }
 }
@@ -1277,6 +1483,12 @@ fn nest_want_host_pointer_grab(instance: &WindowInstance) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn nest_sync_evdev_mouse_capture(instance: &WindowInstance) {
+    let active = instance.game_mode && instance.host_pointer_grabbed && instance.os_focused;
+    crate::evdev_mouse::set_capture_active(active);
+}
+
+#[cfg(target_os = "linux")]
 fn nest_release_host_pointer_grab(instance: &mut WindowInstance) {
     use winit::window::CursorGrabMode;
     if instance.host_pointer_grabbed {
@@ -1284,6 +1496,7 @@ fn nest_release_host_pointer_grab(instance: &mut WindowInstance) {
         instance.host_pointer_grabbed = false;
         info!("[lotus-nest] host pointer grab off (overlay / unlocked)");
     }
+    nest_sync_evdev_mouse_capture(instance);
 }
 
 /// Match host CursorGrab to game shoes while in game mode.
@@ -1295,6 +1508,7 @@ fn nest_sync_pointer_grab(instance: &mut WindowInstance) {
         if want {
             instance.window.set_cursor_visible(false);
         }
+        nest_sync_evdev_mouse_capture(instance);
         return;
     }
     if want {
@@ -1319,6 +1533,7 @@ fn nest_sync_pointer_grab(instance: &mut WindowInstance) {
                 instance.host_pointer_grabbed = false;
             }
         }
+        nest_sync_evdev_mouse_capture(instance);
     } else {
         nest_release_host_pointer_grab(instance);
     }
@@ -1381,6 +1596,13 @@ fn nest_wear_game_pointer_shoes(
 }
 
 #[cfg(target_os = "linux")]
+fn clamp_nested_pointer_coords(x: f64, y: f64, bw: f64, bh: f64) -> (f64, f64) {
+    let max_x = (bw - 1.0).max(0.0);
+    let max_y = (bh - 1.0).max(0.0);
+    (x.clamp(0.0, max_x), y.clamp(0.0, max_y))
+}
+
+#[cfg(target_os = "linux")]
 fn nest_pointer_coords(
     instance: &WindowInstance,
     pane: &PaneInstance,
@@ -1399,19 +1621,35 @@ fn nest_pointer_coords(
             let pane_ar = pw as f64 / ph as f64;
             let buf_ar = bw / bh;
             if (pane_ar - buf_ar).abs() < 0.02 {
-                return (lx * bw / pw as f64, ly * bh / ph as f64);
+                return clamp_nested_pointer_coords(
+                    lx * bw / pw as f64,
+                    ly * bh / ph as f64,
+                    bw,
+                    bh,
+                );
             }
             if buf_ar > pane_ar {
                 let content_h = pw as f64 / buf_ar;
                 let y0 = (ph as f64 - content_h) * 0.5;
-                return (lx * bw / pw as f64, (ly - y0) * bh / content_h);
+                return clamp_nested_pointer_coords(
+                    lx * bw / pw as f64,
+                    (ly - y0) * bh / content_h,
+                    bw,
+                    bh,
+                );
             }
             let content_w = ph as f64 * buf_ar;
             let x0 = (pw as f64 - content_w) * 0.5;
-            return ((lx - x0) * bw / content_w, ly * bh / ph as f64);
+            return clamp_nested_pointer_coords(
+                (lx - x0) * bw / content_w,
+                ly * bh / ph as f64,
+                bw,
+                bh,
+            );
         }
+        return clamp_nested_pointer_coords(lx, ly, bw, bh);
     }
-    (lx, ly)
+    clamp_nested_pointer_coords(lx, ly, pw as f64, ph as f64)
 }
 
 #[cfg(target_os = "linux")]
@@ -1568,99 +1806,74 @@ fn nest_sync_nested_cursor_for_hover(
     }
 }
 
-/// Route cursor movement in atrium HUD/overlay mode (z-ordered hit test).
-/// Updates hover + pointer only — never steals sticky keyboard focus (`active_pane_id`).
-/// Never feeds the primary game: overlay owns the seat until game mode returns.
 #[cfg(target_os = "linux")]
-fn nest_route_cursor_moved(
+fn resolve_overlay_drag_capture<'a>(
+    is_mouse_down: bool,
+    last_mouse_down_pane_id: Option<&'a str>,
+    active_touches: &'a HashMap<u64, String>,
+    primary_game_pane: Option<&str>,
+) -> Option<&'a str> {
+    let candidate = if is_mouse_down {
+        last_mouse_down_pane_id
+    } else {
+        active_touches.values().next().map(|s| s.as_str())
+    };
+    candidate.filter(|id| primary_game_pane != Some(*id))
+}
+
+#[cfg(target_os = "linux")]
+fn nest_release_all_external_buttons(instance: &mut WindowInstance, scale_factor: f32) {
+    let pressed = std::mem::take(&mut instance.pressed_external_buttons);
+    for (pane_id, evdev) in pressed {
+        let target = instance.panes.get(&pane_id).and_then(|pane| {
+            if pane.external_wayland_input.is_none() && pane.external_wayland_server.is_none() {
+                return None;
+            }
+            let (wx, wy) = nest_pointer_coords(instance, pane, instance.last_mouse_pos, scale_factor);
+            Some((
+                pane.external_wayland_input.clone(),
+                pane.external_wayland_server.clone(),
+                wx,
+                wy,
+            ))
+        });
+        if let Some((ext_input, ext_ws, wx, wy)) = target {
+            if let Some(input) = ext_input {
+                input.send_pointer_button_to_pane(&pane_id, wx, wy, evdev, false);
+            } else if let Some(ws) = ext_ws {
+                ws.lock().send_pointer_button_to_pane(&pane_id, wx, wy, evdev, false);
+            }
+        }
+    }
+    instance.is_mouse_down = false;
+    instance.last_mouse_down_pane_id = None;
+    instance.active_touches.clear();
+}
+
+#[cfg(target_os = "linux")]
+fn nest_route_servo_or_remote_motion(
     instance: &mut WindowInstance,
-    event_loop: &ActiveEventLoop,
     uuid: &str,
+    target_id: &str,
     point: Point2D<f32, servo::DevicePixel>,
     scale_factor: f32,
 ) {
-    let prev_hover = instance.hover_pane_id.clone();
-    let prev_was_external = prev_hover.as_ref().is_some_and(|id| {
-        instance
-            .panes
-            .get(id)
-            .map(|p| p.external_wayland_server.is_some())
-            .unwrap_or(false)
-    });
-    let Some(hover_id) =
-        hit_test_pointer_pane(instance, point, scale_factor, true).map(|p| p.id.clone())
-    else {
-        instance.hover_pane_id = None;
-        nest_clear_nested_cursor(instance);
-        // Over empty/game wallpaper — leave Discord, reseat primary so the game
-        // nest seat stays live (independent game shoes keep syncing).
-        if prev_was_external {
-            if let Some(ref ws) = instance.nested_compositor {
-                ws.lock().reseat_primary_pointer_focus();
-            }
-        }
-        return;
-    };
-    let entered = prev_hover.as_deref() != Some(hover_id.as_str());
-    instance.hover_pane_id = Some(hover_id.clone());
-    let hovering_primary = instance.primary_game_pane.as_deref() == Some(hover_id.as_str());
-    let external_motion = instance.panes.get(&hover_id).and_then(|pane| {
-        if pane.external_wayland_server.is_none() {
-            return None;
-        }
-        let ws = pane.external_wayland_server.clone()?;
-        let (tx, ty) = nest_pointer_coords(instance, pane, point, scale_factor);
-        Some((ws, tx, ty))
-    });
-    if let Some((ws, tx, ty)) = external_motion {
-        // Overlay must never feed host motion into the primary game — nest seat
-        // stays on primary unless Discord (or another overlay external) needs it.
-        if hovering_primary {
-            instance.hover_pane_id = None;
-            nest_clear_nested_cursor(instance);
-            if let Some(ref nest) = instance.nested_compositor {
-                nest.lock().reseat_primary_pointer_focus();
-            }
-            return;
-        }
-        // Seat WL keyboard when the pointer enters an external TUI (Ghostty) so
-        // typing works without an extra click after dock focus / F9.
-        if entered {
-            nest_set_keyboard_focus(instance, &hover_id);
-        }
-        ws.lock().send_pointer_motion_to_pane(&hover_id, tx, ty);
-        instance.last_overlay_pointer = Some((hover_id.clone(), tx, ty));
-        nest_sync_nested_cursor_for_hover(instance, Some(event_loop), true);
-        return;
-    }
-    // Left nested overlay surface → Servo/HUD owns the host cursor. Reseat the
-    // game nest pointer so OW cursor/lock shoes keep updating under chrome.
-    nest_clear_nested_cursor(instance);
-    if prev_was_external {
-        if let Some(ref ws) = instance.nested_compositor {
-            ws.lock().reseat_primary_pointer_focus();
-        }
-    }
-    let (px, py, pw, ph, is_external, wayland, translated) =
-        if let Some(pane) = instance.panes.get(&hover_id) {
-            let (px, py, pw, ph) = nest_pane_hit_rect(instance, pane, scale_factor);
-            let mut translated = Point2D::new(point.x - px, point.y - py);
-            let is_external = pane.external_wayland_server.is_some();
-            let wayland = pane.external_wayland_server.clone();
-            if pane.is_remote {
-                if let Some(ref consumer) = pane.remote_consumer {
-                    if consumer.tex_width > 0 && consumer.tex_height > 0 && pw > 0.0 && ph > 0.0 {
-                        translated.x *= consumer.tex_width as f32 / pw;
-                        translated.y *= consumer.tex_height as f32 / ph;
-                    }
+    let translated = if let Some(pane) = instance.panes.get(target_id) {
+        let (px, py, pw, ph) = nest_pane_hit_rect(instance, pane, scale_factor);
+        let mut translated = Point2D::new(point.x - px, point.y - py);
+        if pane.is_remote {
+            if let Some(ref consumer) = pane.remote_consumer {
+                if consumer.tex_width > 0 && consumer.tex_height > 0 && pw > 0.0 && ph > 0.0 {
+                    translated.x *= consumer.tex_width as f32 / pw;
+                    translated.y *= consumer.tex_height as f32 / ph;
                 }
             }
-            (px, py, pw, ph, is_external, wayland, translated)
-        } else {
-            return;
-        };
-    let _ = (px, py, pw, ph, is_external, wayland);
-    if let Some(pane) = instance.panes.get(&hover_id) {
+        }
+        translated
+    } else {
+        return;
+    };
+    if let Some(pane) = instance.panes.get(target_id) {
         if pane.is_remote {
             if let Some(fd) = pane.remote_input_fd {
                 let surface_id = format!("{}:{}", uuid, pane.id);
@@ -1686,6 +1899,120 @@ fn nest_route_cursor_moved(
     }
 }
 
+/// Route cursor movement in atrium HUD/overlay mode (z-ordered hit test).
+/// Updates hover + pointer only — never steals sticky keyboard focus (`active_pane_id`).
+/// Never feeds the primary game: overlay owns the seat until game mode returns.
+#[cfg(target_os = "linux")]
+fn nest_route_cursor_moved(
+    instance: &mut WindowInstance,
+    event_loop: &ActiveEventLoop,
+    uuid: &str,
+    point: Point2D<f32, servo::DevicePixel>,
+    scale_factor: f32,
+) {
+    if let Some(cap_id) = resolve_overlay_drag_capture(
+        instance.is_mouse_down,
+        instance.last_mouse_down_pane_id.as_deref(),
+        &instance.active_touches,
+        instance.primary_game_pane.as_deref(),
+    )
+    .filter(|id| instance.panes.contains_key(*id))
+    .map(|s| s.to_string())
+    {
+        let external_drag = instance.panes.get(&cap_id).and_then(|pane| {
+            if pane.external_wayland_server.is_none() && pane.external_wayland_input.is_none() {
+                return None;
+            }
+            let (tx, ty) = nest_pointer_coords(instance, pane, point, scale_factor);
+            Some((
+                pane.external_wayland_input.clone(),
+                pane.external_wayland_server.clone(),
+                tx,
+                ty,
+            ))
+        });
+        if let Some((input, ws, tx, ty)) = external_drag {
+            if let Some(ref input) = input {
+                input.send_pointer_motion_to_pane(&cap_id, tx, ty);
+            } else if let Some(ref ws) = ws {
+                ws.lock().send_pointer_motion_to_pane(&cap_id, tx, ty);
+            }
+            instance.last_overlay_pointer = Some((cap_id, tx, ty));
+        } else {
+            nest_route_servo_or_remote_motion(instance, uuid, &cap_id, point, scale_factor);
+        }
+        return;
+    }
+
+    let prev_hover = instance.hover_pane_id.clone();
+    let prev_was_external = prev_hover.as_ref().is_some_and(|id| {
+        instance
+            .panes
+            .get(id)
+            .map(|p| p.external_wayland_server.is_some() || p.external_wayland_input.is_some())
+            .unwrap_or(false)
+    });
+    let Some(hover_id) =
+        hit_test_pointer_pane(instance, point, scale_factor, true).map(|p| p.id.clone())
+    else {
+        instance.hover_pane_id = None;
+        nest_clear_nested_cursor(instance);
+        // Over empty/game wallpaper — leave Discord, keep primary unfocused while overlay is up.
+        if prev_was_external {
+            if let Some(ref ws) = instance.nested_compositor {
+                ws.lock().clear_pointer_focus();
+            }
+        }
+        return;
+    };
+    let entered = prev_hover.as_deref() != Some(hover_id.as_str());
+    instance.hover_pane_id = Some(hover_id.clone());
+    let hovering_primary = instance.primary_game_pane.as_deref() == Some(hover_id.as_str());
+    let external_motion = instance.panes.get(&hover_id).and_then(|pane| {
+        if pane.external_wayland_server.is_none() && pane.external_wayland_input.is_none() {
+            return None;
+        }
+        let input = pane.external_wayland_input.clone();
+        let ws = pane.external_wayland_server.clone();
+        let (tx, ty) = nest_pointer_coords(instance, pane, point, scale_factor);
+        Some((input, ws, tx, ty))
+    });
+    if let Some((input, ws, tx, ty)) = external_motion {
+        // Overlay must never feed host motion or reseat pointer focus into the primary game.
+        if hovering_primary {
+            instance.hover_pane_id = None;
+            nest_clear_nested_cursor(instance);
+            if prev_was_external {
+                if let Some(ref nest) = instance.nested_compositor {
+                    nest.lock().clear_pointer_focus();
+                }
+            }
+            return;
+        }
+        // Seat WL keyboard when the pointer enters an external TUI (Ghostty) so
+        // typing works without an extra click after dock focus / F9.
+        if entered {
+            nest_set_keyboard_focus(instance, &hover_id);
+        }
+        if let Some(ref input) = input {
+            input.send_pointer_motion_to_pane(&hover_id, tx, ty);
+        } else if let Some(ref ws) = ws {
+            ws.lock().send_pointer_motion_to_pane(&hover_id, tx, ty);
+        }
+        instance.last_overlay_pointer = Some((hover_id.clone(), tx, ty));
+        nest_sync_nested_cursor_for_hover(instance, Some(event_loop), true);
+        return;
+    }
+    // Left nested overlay surface → Servo/HUD owns the host cursor.
+    nest_clear_nested_cursor(instance);
+    if prev_was_external {
+        if let Some(ref ws) = instance.nested_compositor {
+            ws.lock().clear_pointer_focus();
+        }
+    }
+    nest_route_servo_or_remote_motion(instance, uuid, &hover_id, point, scale_factor);
+}
+
 #[cfg(target_os = "linux")]
 fn nest_resolve_button_target(
     instance: &WindowInstance,
@@ -1703,6 +2030,7 @@ fn nest_resolve_button_target(
 #[cfg(target_os = "linux")]
 fn nest_route_mouse_button(
     instance: &mut WindowInstance,
+    event_loop: &ActiveEventLoop,
     uuid: &str,
     button: winit::event::MouseButton,
     is_pressed: bool,
@@ -1712,6 +2040,16 @@ fn nest_route_mouse_button(
         return;
     };
     if is_pressed {
+        let target_is_external = instance.panes.get(&target_id).is_some_and(|p| {
+            p.external_wayland_server.is_some() || p.external_wayland_input.is_some()
+        });
+        if let Some(ref ws) = instance.nested_compositor {
+            ws.lock().dismiss_popups_except(if target_is_external {
+                Some(target_id.as_str())
+            } else {
+                None
+            });
+        }
         instance.last_mouse_down_pane_id = Some(target_id.clone());
         // Click-to-focus: sticky until the next overlay click (or return to game mode).
         nest_set_keyboard_focus(instance, &target_id);
@@ -1724,6 +2062,7 @@ fn nest_route_mouse_button(
         let evdev = winit_mouse_button_evdev(button);
         let (wx, wy) = nest_pointer_coords(instance, pane, instance.last_mouse_pos, scale_factor);
         (
+            pane.external_wayland_input.clone(),
             pane.external_wayland_server.clone(),
             pane.is_remote,
             pane.remote_input_fd,
@@ -1736,14 +2075,54 @@ fn nest_route_mouse_button(
             wy,
         )
     });
-    let Some((wayland, is_remote, remote_fd, pane_id, mut translated, pw, ph, evdev, wx, wy)) =
-        pointer_plan
+    let Some((
+        ext_input,
+        wayland,
+        is_remote,
+        remote_fd,
+        pane_id,
+        mut translated,
+        pw,
+        ph,
+        evdev,
+        wx,
+        wy,
+    )) = pointer_plan
     else {
         return;
     };
-    if let Some(ws) = wayland {
-        ws.lock()
-            .send_pointer_button_to_pane(&pane_id, wx, wy, evdev, is_pressed);
+    if ext_input.is_some() || wayland.is_some() {
+        if is_pressed {
+            if !instance
+                .pressed_external_buttons
+                .iter()
+                .any(|(id, b)| id == &pane_id && *b == evdev)
+            {
+                instance.pressed_external_buttons.push((pane_id.clone(), evdev));
+            }
+        } else {
+            instance
+                .pressed_external_buttons
+                .retain(|(id, b)| !(id == &pane_id && *b == evdev));
+        }
+        if let Some(input) = ext_input {
+            input.send_pointer_button_to_pane(&pane_id, wx, wy, evdev, is_pressed);
+        } else if let Some(ws) = wayland {
+            ws.lock()
+                .send_pointer_button_to_pane(&pane_id, wx, wy, evdev, is_pressed);
+        }
+        if !is_pressed
+            && instance.pressed_external_buttons.is_empty()
+            && instance.active_touches.is_empty()
+        {
+            nest_route_cursor_moved(
+                instance,
+                event_loop,
+                uuid,
+                instance.last_mouse_pos,
+                scale_factor,
+            );
+        }
         return;
     }
     let action = if is_pressed {
@@ -2048,6 +2427,13 @@ pub(crate) fn is_gamescope_session_pub() -> bool {
     is_gamescope_session()
 }
 
+/// True when Atrium should own ScreenCast (Gamescope-as-session / Game Mode).
+/// False under GNOME/KDE/etc so their XDP chooser stays in charge.
+#[cfg(target_os = "linux")]
+pub(crate) fn should_own_screencast_pub() -> bool {
+    should_own_screencast()
+}
+
 #[cfg(target_os = "linux")]
 fn is_gamescope_session() -> bool {
     if std::env::var_os("ATRIUM_GAMEMODE").is_some_and(|v| v != "0") {
@@ -2059,6 +2445,40 @@ fn is_gamescope_session() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP")
         .map(|d| d.to_ascii_lowercase().contains("gamescope"))
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn should_own_screencast() -> bool {
+    match std::env::var("ATRIUM_SCREENCAST")
+        .ok()
+        .map(|v| v.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1") | Some("true") | Some("yes") => return true,
+        Some("0") | Some("false") | Some("no") => return false,
+        _ => {}
+    }
+    if std::env::var("ATRIUM_OWN_SCREENCAST")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    let desk = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if desk.contains("gamescope") {
+        return true;
+    }
+    // Nested under a real desktop DE → do not claim ScreenCast.
+    const DESKTOP_DE: &[&str] = &[
+        "gnome", "kde", "plasma", "hypr", "sway", "cosmic", "unity", "xfce", "mate",
+        "cinnamon", "lxqt", "niri",
+    ];
+    if DESKTOP_DE.iter().any(|d| desk.contains(d)) {
+        return false;
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -2388,6 +2808,101 @@ fn nest_apply_session_env(cmd: &mut std::process::Command) {
             );
         }
     }
+    // Only when we own ScreenCast: nest clients must see the gamescope desktop
+    // so their getDisplayMedia hits the same XDP routing as the host.
+    if should_own_screencast() {
+        if let Ok(desk) = std::env::var("XDG_CURRENT_DESKTOP") {
+            cmd.env("XDG_CURRENT_DESKTOP", desk);
+        } else {
+            cmd.env("XDG_CURRENT_DESKTOP", "gamescope");
+        }
+        cmd.env("ATRIUM_OWN_SCREENCAST", "1");
+        // Host forces XDG_SESSION_TYPE=x11 for winit tagging; Chromium's
+        // WebRTCPipeWireCapturer keys off session type + WAYLAND_DISPLAY and
+        // otherwise falls back to X11 DesktopCapturer (which fails in the nest).
+        cmd.env("XDG_SESSION_TYPE", "wayland");
+    }
+}
+
+fn extract_flatpak_app_id(args: &[String]) -> Option<&str> {
+    let run_pos = args.iter().position(|a| a == "run")?;
+    for arg in &args[run_pos + 1..] {
+        if !arg.starts_with('-') && !arg.is_empty() {
+            return Some(arg.as_str());
+        }
+    }
+    None
+}
+
+fn is_discord_rpc_flatpak_app(app_id: &str) -> bool {
+    matches!(app_id, "com.discordapp.Discord" | "dev.vencord.Vesktop")
+}
+
+fn should_bridge_flatpak_rpc(app_id: &str, host_link: &std::path::Path) -> bool {
+    if is_discord_rpc_flatpak_app(app_id) {
+        return true;
+    }
+    if let Ok(target) = std::fs::read_link(host_link) {
+        let s = target.to_string_lossy();
+        let app_suffix = format!("/app/{}/discord-ipc-0", app_id);
+        return s.ends_with(&app_suffix)
+            || (s.contains("/lotus-nest-") && s.ends_with("/discord-ipc-0"));
+    }
+    false
+}
+
+/// Bridge a Flatpak child's isolated `discord-ipc-0` socket into the host's
+/// `$XDG_RUNTIME_DIR/discord-ipc-0` without clobbering a real non-symlink host socket.
+fn bridge_flatpak_discord_ipc(
+    app_id: &str,
+    host_runtime: &std::path::Path,
+    isolated_runtime: &std::path::Path,
+) {
+    if host_runtime == isolated_runtime {
+        return;
+    }
+    let host_link = host_runtime.join("discord-ipc-0");
+    if !should_bridge_flatpak_rpc(app_id, &host_link) {
+        return;
+    }
+
+    let isolated_sock = isolated_runtime.join("discord-ipc-0");
+    // Remove any leftover socket in our private runtime dir so the newly spawned
+    // client always binds slot 0 instead of falling back to discord-ipc-1.
+    let _ = std::fs::remove_file(&isolated_sock);
+
+    match std::fs::symlink_metadata(&host_link) {
+        Ok(meta) if !meta.file_type().is_symlink() => {
+            warn!(
+                "[lotus-nest] skipping flatpak rpc bridge: {} exists and is not a symlink",
+                host_link.display()
+            );
+            return;
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(&host_link);
+        }
+        Err(_) => {}
+    }
+
+    #[cfg(unix)]
+    match std::os::unix::fs::symlink(&isolated_sock, &host_link) {
+        Ok(()) => {
+            info!(
+                "[lotus-nest] flatpak rpc bridge: {} -> {}",
+                host_link.display(),
+                isolated_sock.display()
+            );
+        }
+        Err(e) => {
+            warn!(
+                "[lotus-nest] flatpak rpc bridge failed ({} -> {}): {}",
+                host_link.display(),
+                isolated_sock.display(),
+                e
+            );
+        }
+    }
 }
 
 fn sanitize_nested_gamescope_env(cmd: &mut std::process::Command, restore_steam_overlay: bool) {
@@ -2592,6 +3107,11 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
+        // Dedicated evdev mouse thread handles locked raw aim + clicks atomically;
+        // fallback to strictly 1:1 winit XI2 deltas only when evdev is unavailable/disabled.
+        if crate::evdev_mouse::is_supplying_mouse() {
+            return;
+        }
         // Raw relative deltas while the host cursor is grabbed in game mode.
         // Absolute CursorMoved is suppressed while grabbed (avoids aim doubling).
         let DeviceEvent::MouseMotion { delta: (dx, dy) } = event else {
@@ -2600,14 +3120,18 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
+        let now_ns = crate::pacing::clock_monotonic_ns();
         for instance in self.windows.values() {
             if !instance.game_mode || !instance.host_pointer_grabbed {
                 continue;
             }
-            let Some(ref ws) = instance.nested_compositor else {
-                continue;
-            };
-            ws.lock().send_pointer_relative_motion(dx, dy);
+            if let Some(ref input) = instance.wayland_input {
+                input.push_relative_motion(dx, dy, now_ns);
+                crate::pacing::note_input_hw_sample(false);
+            } else if let Some(ref ws) = instance.nested_compositor {
+                ws.lock().push_relative_motion(dx, dy, now_ns);
+                crate::pacing::note_input_hw_sample(false);
+            }
         }
     }
 
@@ -2648,25 +3172,63 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
             let mhz = window.refresh_rate_millihertz.max(1);
             pace_refresh_mhz = mhz;
 
-            // SoftFifo while nest is GameActive — including under the overlay —
-            // so chrome open does not free-run at panel Hz. Pad Wake still breaks
-            // WaitUntil; Nav is one-per-turn so gate defer is fine.
+            // Unified SoftFifo active predicate (matches atrium_host_present & RedrawRequested).
             #[cfg(target_os = "linux")]
-            let soft_fifo_active = viewable
-                && crate::pacing::fixed_software_fifo(window)
-                && crate::pacing::present_activity(window)
-                    == crate::pacing::PresentActivity::GameActive;
+            let soft_fifo_active = crate::pacing::soft_fifo_enforced(window);
+            #[cfg(not(target_os = "linux"))]
+            let soft_fifo_active = false;
+            #[cfg(target_os = "linux")]
+            if !soft_fifo_active {
+                window.scene_ready_for_swap = false;
+            }
             #[cfg(target_os = "linux")]
             if soft_fifo_active {
-                if let Some(until) = crate::pacing::soft_fifo_gate_instant() {
-                    soft_fifo_wake = Some(match soft_fifo_wake {
-                        Some(prev) => prev.min(until),
-                        None => until,
+                let live_game_mode = window.game_mode
+                    && crate::pacing::present_activity(window)
+                        == crate::pacing::PresentActivity::GameActive;
+                let has_present_work = window.scene_ready_for_swap
+                    || crate::pacing::wants_fixed_hold_cadence(window)
+                    || crate::pacing::primary_has_unpresented_frame(window)
+                    || window.force_scene_repaint
+                    || window.overlay_dirty
+                    || window.committed_layout.is_some()
+                    || window.panes.values().any(|p| {
+                        let visible_or_needed =
+                            !live_game_mode || p.is_remote || p.is_visible || p.pending_visible;
+                        (p.needs_repaint && visible_or_needed)
+                            || p.is_dirty
+                            || p.frame_seq != p.last_presented_seq
+                            || (p.is_remote
+                                && viewable
+                                && p.remote_consumer
+                                    .as_ref()
+                                    .is_some_and(|c| c.has_unread_frame()))
                     });
-                }
-                if crate::pacing::soft_fifo_gate_due() {
-                    any_needs_repaint = true;
-                    reason = "soft_fifo gate due".into();
+                if has_present_work {
+                    let until = if window.scene_ready_for_swap {
+                        crate::pacing::soft_fifo_gate_instant()
+                    } else {
+                        crate::pacing::soft_fifo_composite_instant()
+                    };
+                    if let Some(until) = until {
+                        soft_fifo_wake = Some(match soft_fifo_wake {
+                            Some(prev) => prev.min(until),
+                            None => until,
+                        });
+                    }
+                    let due = if window.scene_ready_for_swap {
+                        crate::pacing::soft_fifo_gate_due()
+                    } else {
+                        crate::pacing::soft_fifo_composite_due()
+                    };
+                    if due {
+                        any_needs_repaint = true;
+                        reason = if window.scene_ready_for_swap {
+                            "soft_fifo swap gate".into()
+                        } else {
+                            "soft_fifo composite window".into()
+                        };
+                    }
                 }
             } else if viewable && crate::pacing::wants_stall_present_timer(window) {
                 // UiIdle stall / non-SoftFifo hold — safe to pace-redraw.
@@ -2701,17 +3263,30 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         if let Some(consumer) = pane.remote_consumer.as_ref() {
                             if consumer.has_unread_frame() {
                                 pending_remote_work = true;
-                                any_needs_repaint = true;
-                                reason = format!("Remote pane '{}' has unread SHM frame", pane.id);
+                                if !soft_fifo_active {
+                                    any_needs_repaint = true;
+                                    reason = format!("Remote pane '{}' has unread SHM frame", pane.id);
+                                }
                             }
                         }
                     }
                 }
-                // HUD/Servo: game input + GameActive → defer to next game present.
-                // Overlay/edit wakes immediately even if the nest is still live.
+                // HUD/Servo: game input + GameActive (or SoftFifo gate) → defer to next gate/game present.
+                // Ignore completely hidden Servo panes during live GameActive so background DOM work
+                // never marks the overlay dirty or wakes unnecessary compositing.
                 if pane.needs_repaint && viewable {
                     #[cfg(target_os = "linux")]
-                    if crate::pacing::defer_overlay_servo_wake(window) {
+                    if window.game_mode
+                        && !pane.is_remote
+                        && !pane.is_visible
+                        && !pane.pending_visible
+                        && crate::pacing::present_activity(window)
+                            == crate::pacing::PresentActivity::GameActive
+                    {
+                        continue;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if soft_fifo_active || crate::pacing::defer_overlay_servo_wake(window) {
                         window.overlay_dirty = true;
                         continue;
                     }
@@ -2804,12 +3379,16 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
             | EngineCommand::RedrawWindow(_)
             | EngineCommand::NewFrameReady(_, _)
             | EngineCommand::ExecuteScript(_, _, _)
+            | EngineCommand::UpdateDragRegions(_, _, _, _)
+            | EngineCommand::IpcMessage(_, _)
+            | EngineCommand::IpcMessages(_, _)
             | EngineCommand::ApplyHostUpscale { .. } => true,
             #[cfg(target_os = "linux")]
             EngineCommand::NestedCursor { .. }
             | EngineCommand::NestedPointerLock { .. }
             | EngineCommand::ControllerPadAction { .. }
-            | EngineCommand::ControllerPadKey { .. } => true,
+            | EngineCommand::ControllerPadKey { .. }
+            | EngineCommand::SetGameActivityProbe { .. } => true,
             _ => false,
         };
         if !skip_spin {
@@ -2938,6 +3517,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     nest_host_diag(
                         "gamescope: STEAM_GAME tagged then mapped before EGL surface",
                     );
+                    // ScreenCast backend → Gamescope PipeWire node for Discord Go Live.
+                    crate::dbus_screencast::ensure_started(&window_id);
                 }
 
                 let display_handle = match window.display_handle() {
@@ -3165,6 +3746,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         animating: false,
                         is_dirty: true,
                         needs_repaint: false,
+                        needs_repaint_since: None,
                         is_visible: false,
                         pointer_passthrough: false,
                         drag_regions: Vec::new(),
@@ -3196,6 +3778,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         external_surface_slot: None,
                         #[cfg(target_os = "linux")]
                         external_wayland_server: None,
+                        #[cfg(target_os = "linux")]
+                        external_wayland_input: None,
                         #[cfg(target_os = "linux")]
                         external_child_pid: None,
                         #[cfg(target_os = "linux")]
@@ -3265,6 +3849,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     primary_pane_id,
                     last_mouse_down_pane_id: None,
                     active_touches: HashMap::new(),
+                    #[cfg(target_os = "linux")]
+                    pressed_external_buttons: Vec::new(),
                     rendering_context,
                     gl,
                     window: window.clone(),
@@ -3321,6 +3907,66 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     u_sgsr_oes_threshold_loc: None,
                     #[cfg(target_os = "linux")]
                     u_sgsr_oes_use_edge_loc: None,
+                    #[cfg(target_os = "linux")]
+                    asgsr_program: None,
+                    #[cfg(target_os = "linux")]
+                    asgsr_program_oes: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_size_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_radius_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_flip_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_texel_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_src_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_var_floor_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_var_ceil_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_diag_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_dither_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_tangent_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_edge_sharp_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_noise_enable_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_noise_amp_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_frame_idx_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_size_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_radius_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_flip_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_texel_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_src_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_var_floor_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_var_ceil_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_diag_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_dither_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_tangent_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_edge_sharp_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_noise_enable_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_noise_amp_loc: None,
+                    #[cfg(target_os = "linux")]
+                    u_asgsr_oes_frame_idx_loc: None,
                     #[cfg(target_os = "linux")]
                     comp_vs: None,
                     #[cfg(target_os = "linux")]
@@ -3402,6 +4048,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     #[cfg(target_os = "linux")]
                     nested_compositor: None,
                     #[cfg(target_os = "linux")]
+                    wayland_input: None,
+                    #[cfg(target_os = "linux")]
                     pacing_policy: crate::pacing::resolve_pacing_policy(),
                     #[cfg(target_os = "linux")]
                     pacing_policy_generation: 0,
@@ -3409,6 +4057,10 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     overlay_dirty: false,
                     #[cfg(target_os = "linux")]
                     last_occluded_frame_done: None,
+                    #[cfg(target_os = "linux")]
+                    scene_ready_for_swap: false,
+                    #[cfg(target_os = "linux")]
+                    game_activity_probe: crate::gl::game_activity::GameActivityProbe::new(),
                 };
 
                 instance.init_stencil_program();
@@ -3740,6 +4392,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         pane.current_servo_size = pane.requested_servo_size;
                         pane.ready_frame_size = Some(pane.current_servo_size);
                         pane.needs_repaint = true;
+                        pane.needs_repaint_since.get_or_insert_with(std::time::Instant::now);
 
                         let was_first_frame = !pane.first_frame_painted;
                         if was_first_frame {
@@ -3941,6 +4594,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         animating: false,
                         is_dirty: true,
                         needs_repaint: false,
+                        needs_repaint_since: None,
                         is_visible: false,
                         pointer_passthrough: false,
                         drag_regions: Vec::new(),
@@ -3973,6 +4627,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         external_surface_slot: None,
                         #[cfg(target_os = "linux")]
                         external_wayland_server: None,
+                        #[cfg(target_os = "linux")]
+                        external_wayland_input: None,
                         #[cfg(target_os = "linux")]
                         external_child_pid: None,
                         #[cfg(target_os = "linux")]
@@ -4059,6 +4715,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         // Remotes never take the local paint path; leave needs_repaint
                         // false so lock-step dispatch is not permanently blocked.
                         needs_repaint: false,
+                        needs_repaint_since: None,
                         is_visible: visible,
                         pointer_passthrough: false,
                         drag_regions: Vec::new(),
@@ -4091,6 +4748,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         external_surface_slot: None,
                         #[cfg(target_os = "linux")]
                         external_wayland_server: None,
+                        #[cfg(target_os = "linux")]
+                        external_wayland_input: None,
                         #[cfg(target_os = "linux")]
                         external_child_pid: None,
                         #[cfg(target_os = "linux")]
@@ -4177,38 +4836,47 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     ));
                     let dummy_webview = WebViewBuilder::new(&servo, offscreen_ctx.clone()).build();
 
-                    let wayland_server = if let Some(ref ws) = instance.nested_compositor {
-                        ws.clone()
-                    } else {
-                        // Fixed nested output size (game render res), independent of pane layout —
-                        // same idea as gamescope -W/-H. Buffer is letterboxed into the pane.
-                        let (out_w, out_h) = crate::wayland::nest_game_output_size();
-                        let refresh_mhz = instance.refresh_rate_millihertz.max(1);
-                        match crate::wayland::LotusWaylandServer::start(
-                            window_id.clone(),
-                            out_w,
-                            out_h,
-                            refresh_mhz,
-                        ) {
-                            Ok(s) => {
-                                let arc = Arc::new(parking_lot::Mutex::new(s));
-                                instance.nested_compositor = Some(arc.clone());
-                                instance.pacing_policy = crate::pacing::resolve_pacing_policy();
-                                arc.lock()
-                                    .set_pacing_policy(instance.pacing_policy);
-                                // Backup display clock if WaitUntil is dropped (esp. X11/gamescope).
-                                start_gamescope_present_cadence(
-                                    window_id.clone(),
-                                    instance.refresh_rate_millihertz.max(1),
-                                );
-                                arc
+                    let (wayland_server, wayland_input_handle) =
+                        if let Some(ref ws) = instance.nested_compositor {
+                            let h = instance
+                                .wayland_input
+                                .clone()
+                                .unwrap_or_else(|| ws.lock().input_handle());
+                            instance.wayland_input = Some(h.clone());
+                            (ws.clone(), h)
+                        } else {
+                            // Fixed nested output size (game render res), independent of pane layout —
+                            // same idea as gamescope -W/-H. Buffer is letterboxed into the pane.
+                            let (out_w, out_h) = crate::wayland::nest_game_output_size();
+                            let refresh_mhz = instance.refresh_rate_millihertz.max(1);
+                            match crate::wayland::LotusWaylandServer::start(
+                                window_id.clone(),
+                                out_w,
+                                out_h,
+                                refresh_mhz,
+                            ) {
+                                Ok(s) => {
+                                    let h = s.input_handle();
+                                    s.set_pacing_policy(instance.pacing_policy);
+                                    instance.pacing_policy = crate::pacing::resolve_pacing_policy();
+                                    s.set_pacing_policy(instance.pacing_policy);
+                                    let arc = Arc::new(parking_lot::Mutex::new(s));
+                                    instance.nested_compositor = Some(arc.clone());
+                                    instance.wayland_input = Some(h.clone());
+                                    crate::evdev_mouse::ensure_started(h.clone());
+                                    // Backup display clock if WaitUntil is dropped (esp. X11/gamescope).
+                                    start_gamescope_present_cadence(
+                                        window_id.clone(),
+                                        instance.refresh_rate_millihertz.max(1),
+                                    );
+                                    (arc, h)
+                                }
+                                Err(e) => {
+                                    error!("[lotus-nest] failed to start nested Wayland server: {}", e);
+                                    return;
+                                }
                             }
-                            Err(e) => {
-                                error!("[lotus-nest] failed to start nested Wayland server: {}", e);
-                                return;
-                            }
-                        }
-                    };
+                        };
 
                     let surface_slot = Arc::new(parking_lot::Mutex::new(crate::wayland::ExternalSurfaceSlot::default()));
 
@@ -4322,6 +4990,15 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         let is_flatpak = command == "flatpak";
                         let wayland_client = is_flatpak || !is_primary;
                         if is_flatpak {
+                            if let Some(app_id) = extract_flatpak_app_id(&effective_args) {
+                                if let Ok(host_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+                                    bridge_flatpak_discord_ipc(
+                                        app_id,
+                                        std::path::Path::new(&host_runtime),
+                                        &isolated_runtime,
+                                    );
+                                }
+                            }
                             cmd.env("XDG_RUNTIME_DIR", &isolated_runtime);
                             cmd.env("WAYLAND_DISPLAY", &wayland_display);
                         } else if let Ok(host_runtime) = std::env::var("XDG_RUNTIME_DIR") {
@@ -4422,8 +5099,17 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 let pid = child.id();
                                 info!("[lotus-nest] spawned '{}' with PID {}", command, pid);
                                 child_pid = Some(pid);
-                                wayland_server.lock().update_pane_pid(&pane_id, pid);
-                                // Reap exit; if the primary game dies (Alt+F4 etc.), tear down atrium.
+                                let exit_tracker = {
+                                    let srv = wayland_server.lock();
+                                    srv.update_pane_pid(&pane_id, pid);
+                                    let tracker = srv.exit_tracker();
+                                    if is_primary {
+                                        tracker.set_primary_group_alive(true);
+                                    }
+                                    tracker
+                                };
+                                // Reap exit; if the primary game tree dies AND zero managed base
+                                // surfaces remain after the 1.5s grace window, tear down atrium.
                                 let exit_window_id = window_id.clone();
                                 let exit_pane_id = pane_id.clone();
                                 let close_on_exit = is_primary;
@@ -4433,7 +5119,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     .spawn(move || {
                                         // Steam's launch wrapper can exit as soon as it hands off.
                                         // Stay up for that. If Proton was in the process group,
-                                        // wait until the group is gone, then tear the host down.
+                                        // wait until the group is gone, then check base surfaces + grace.
                                         let pgid = pid as i32;
                                         let mut direct = Some(child);
                                         let mut status = None;
@@ -4464,17 +5150,34 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                             close_on_exit,
                                             lifetime_ms
                                         );
-                                        if close_on_exit && lifetime_ms >= 3000 {
-                                            if let Some(proxy) = EVENT_LOOP_PROXY.get() {
-                                                let _ = proxy.send_event(
-                                                    EngineCommand::CloseWindow(exit_window_id.clone()),
+                                        if close_on_exit {
+                                            exit_tracker.set_primary_group_alive(false);
+                                            let ever_presented = exit_tracker.primary_ever_presented();
+                                            let remaining = exit_tracker.count_managed_primary_surfaces();
+                                            if lifetime_ms < 3000 && !ever_presented && remaining == 0 {
+                                                info!(
+                                                    "[lotus-nest] primary child exited after {}ms before base surface — leaving host up for detached handoff",
+                                                    lifetime_ms
                                                 );
+                                                return;
                                             }
-                                        } else if close_on_exit {
-                                            info!(
-                                                "[lotus-nest] primary child exited after {}ms — leaving host up",
-                                                lifetime_ms
-                                            );
+                                            let mut empty_since: Option<Instant> = None;
+                                            let grace = Duration::from_millis(crate::wayland::PRIMARY_EXIT_GRACE_MS);
+                                            loop {
+                                                if exit_tracker.is_primary_group_alive() {
+                                                    return;
+                                                }
+                                                if exit_tracker.count_managed_primary_surfaces() == 0 {
+                                                    let start = *empty_since.get_or_insert_with(Instant::now);
+                                                    if start.elapsed() >= grace {
+                                                        exit_tracker.request_exit();
+                                                        return;
+                                                    }
+                                                } else {
+                                                    empty_since = None;
+                                                }
+                                                std::thread::sleep(Duration::from_millis(100));
+                                            }
                                         } else {
                                             push_renderer_ipc(
                                                 &exit_window_id,
@@ -4510,6 +5213,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         animating: false,
                         is_dirty: true,
                         needs_repaint: false,
+                        needs_repaint_since: None,
                         is_visible: visible,
                         pointer_passthrough: false,
                         drag_regions: Vec::new(),
@@ -4539,6 +5243,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         await_host_composited_frame: false,
                         external_surface_slot: Some(surface_slot),
                         external_wayland_server: Some(wayland_server),
+                        external_wayland_input: Some(wayland_input_handle),
                         external_child_pid: child_pid,
                         external_follow_dock: overlay_follow,
                         external_client_upscale_sgsr: client_upscale_sgsr,
@@ -4648,12 +5353,18 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     Ok(cfg) => {
                         let applied = crate::window::set_host_upscale_config(cfg);
                         info!(
-                            "[lotus-upscale] apply mode={} rcas={} sgsr_thr={:.5} sgsr_sharp={:.3} edge_dir={} rcas_stops={:.3} a4k_mode={} a4k_tier={} a4k_plus_a={}",
+                            "[lotus-upscale] apply mode={} rcas={} sgsr_thr={:.5} sgsr_sharp={:.3} edge_dir={} asgsr_floor={:.4} asgsr_ceil={:.4} asgsr_diag={:.3} asgsr_dither={:.3} asgsr_tangent={:.3} asgsr_bite={:.3} rcas_stops={:.3} a4k_mode={} a4k_tier={} a4k_plus_a={}",
                             applied.mode.as_str(),
                             applied.sharpen_rcas,
                             applied.sgsr_edge_threshold,
                             applied.sgsr_edge_sharpness,
                             applied.sgsr_use_edge_direction,
+                            applied.asgsr_variance_floor,
+                            applied.asgsr_variance_ceil,
+                            applied.asgsr_diag_weight,
+                            applied.asgsr_dither_amp,
+                            applied.asgsr_tangent_shift,
+                            applied.asgsr_edge_sharpness,
                             applied.rcas_sharpness_stops,
                             applied.anime4k_mode,
                             applied.anime4k_tier,
@@ -4689,12 +5400,39 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 "sgsrEdgeThreshold": applied.sgsr_edge_threshold,
                                 "sgsrEdgeSharpness": applied.sgsr_edge_sharpness,
                                 "sgsrUseEdgeDirection": applied.sgsr_use_edge_direction,
+                                "asgsrVarianceFloor": applied.asgsr_variance_floor,
+                                "asgsrVarianceCeil": applied.asgsr_variance_ceil,
+                                "asgsrDiagWeight": applied.asgsr_diag_weight,
+                                "asgsrDitherAmp": applied.asgsr_dither_amp,
+                                "asgsrTangentShift": applied.asgsr_tangent_shift,
+                                "asgsrEdgeSharpness": applied.asgsr_edge_sharpness,
+                                "asgsrPerceptualNoise": applied.asgsr_perceptual_noise,
+                                "asgsrPerceptualNoiseAmp": applied.asgsr_perceptual_noise_amp,
                                 "rcasSharpnessStops": applied.rcas_sharpness_stops,
                             }),
                         );
                     }
                     Err(e) => {
                         warn!("[lotus-upscale] ApplyHostUpscale bad json: {}", e);
+                    }
+                }
+            },
+            #[cfg(target_os = "linux")]
+            EngineCommand::SetGameActivityProbe {
+                window_id,
+                enabled,
+                interval_ms,
+            } => {
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    if enabled {
+                        instance.game_activity_probe.enable(interval_ms);
+                        instance.force_scene_repaint = true;
+                        if window_is_viewable(instance) {
+                            instance.window.request_redraw();
+                        }
+                    } else {
+                        let _ = instance.rendering_context.make_current();
+                        instance.game_activity_probe.disable(&instance.gl);
                     }
                 }
             },
@@ -5630,20 +6368,15 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         // / overlay_dirty piggyback on that same gate — bypassing it here
                         // free-ran the mailbox (hitch / one-frame rewind).
                         #[cfg(target_os = "linux")]
-                        if crate::pacing::fixed_software_fifo(instance)
-                            && crate::pacing::present_activity(instance)
-                                == crate::pacing::PresentActivity::GameActive
-                            && !crate::pacing::soft_fifo_gate_due()
-                        {
-                            // ATRIUM_NO_SOFT_SPIN=1 — leak A/B: skip Servo spin on
-                            // early SoftFifo wakes (MozJS arenas climbed ~11MB/min
-                            // with no plugins when spinning every spare redraw).
-                            if std::env::var_os("ATRIUM_NO_SOFT_SPIN").is_none() {
-                                if let Some(servo) = &self.servo {
-                                    servo.spin_event_loop();
-                                }
+                        if crate::pacing::soft_fifo_enforced(instance) {
+                            let due = if instance.scene_ready_for_swap {
+                                crate::pacing::soft_fifo_gate_due()
+                            } else {
+                                crate::pacing::soft_fifo_composite_due()
+                            };
+                            if !due {
+                                return;
                             }
-                            return;
                         }
 
                         let _ = instance.rendering_context.make_current();
@@ -5676,82 +6409,43 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             crate::pacing::should_defer_overlay_servo_paint(instance);
                         #[cfg(not(target_os = "linux"))]
                         let defer_overlay_servo = false;
+                        // In live gameplay (game_mode + GameActive), push visible HUD/Servo paints
+                        // post-swap (into the ~12ms idle window after eglSwapBuffers) so a
+                        // WebRender context switch/paint never blows the vblank gate.
                         #[cfg(target_os = "linux")]
-                        if defer_overlay_servo {
-                            instance.overlay_dirty = true;
-                        }
+                        let defer_servo_post_swap = instance.game_mode
+                            && instance.nested_compositor.is_some()
+                            && crate::pacing::present_activity(instance)
+                                == crate::pacing::PresentActivity::GameActive;
+                        #[cfg(not(target_os = "linux"))]
+                        let defer_servo_post_swap = false;
 
                         unsafe {
                             // 1. UNIVERSAL PAINT BLOCK
                             // Paint any panes that have new rendered frames ready in Servo
+                            let mut overlay_painted = false;
                             for p in instance.panes.values_mut() {
                                 if p.is_remote {
                                     continue;
                                 }
-                                // frame_seq>0 ⇒ we already have an FBO to composite.
-                                if defer_overlay_servo && p.needs_repaint && p.frame_seq > 0 {
+                                // During live gameplay, never switch GL context to paint hidden Servo panes.
+                                if defer_servo_post_swap && !p.is_visible && !p.pending_visible {
                                     continue;
                                 }
-                                if p.needs_repaint {
-                                    if let Some(target_size) = p.ready_frame_size {
-                                        let safe_size = ServoPhysicalSize::new(target_size.width.max(1), target_size.height.max(1));
-                                        // Stale frame: a newer webview.resize() already moved
-                                        // Webrender/FB past this ready size. Painting it asserts
-                                        // in webrender (src_size <= len) / leaves inside_frame.
-                                        if p.requested_servo_size != safe_size {
-                                            p.needs_repaint = false;
-                                            // Re-arm so Servo can notify for the post-resize frame.
-                                            p.ready_to_repaint.store(true, Ordering::SeqCst);
-                                            continue;
-                                        }
-                                        if p.offscreen_ctx.size() != safe_size {
-                                            let _ = p.offscreen_ctx.make_current();
-                                            p.offscreen_ctx.resize(safe_size);
-                                        }
+                                // first_frame_painted && frame_seq>0 ⇒ we already have an FBO to composite.
+                                if (defer_overlay_servo || defer_servo_post_swap)
+                                    && p.needs_repaint
+                                    && p.first_frame_painted
+                                    && p.frame_seq > 0
+                                {
+                                    #[cfg(target_os = "linux")]
+                                    if p.is_visible || p.pending_visible {
+                                        instance.overlay_dirty = true;
                                     }
-
-                                    let current_size = p.offscreen_ctx.size();
-                                    if current_size.width > 0 && current_size.height > 0 {
-                                        if let Some(target_size) = p.ready_frame_size {
-                                            let safe_size = ServoPhysicalSize::new(target_size.width.max(1), target_size.height.max(1));
-                                            if current_size != safe_size {
-                                                p.needs_repaint = false;
-                                                p.ready_to_repaint.store(true, Ordering::SeqCst);
-                                                continue;
-                                            }
-                                        }
-                                        let _ = p.offscreen_ctx.make_current();
-                                        use glow::HasContext;
-                                        // Shared window GL (SHM / compositor). Reset unpack so
-                                        // Webrender Immediate uploads see default pixel-store state.
-                                        instance.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
-                                        instance.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-                                        instance.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
-                                        while instance.gl.get_error() != glow::NO_ERROR {}
-                                        // Webrender asserts are process-fatal; isolate one bad
-                                        // frame so a resize race cannot take down the host.
-                                        let paint_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                            p.webview.paint();
-                                        }));
-                                        if let Err(payload) = paint_result {
-                                            let msg = payload
-                                                .downcast_ref::<&str>()
-                                                .map(|s| (*s).to_string())
-                                                .or_else(|| payload.downcast_ref::<String>().cloned())
-                                                .unwrap_or_else(|| "unknown panic".into());
-                                            warn!(
-                                                "Rust: webview.paint panicked for pane '{}' (size {}x{}): {msg}",
-                                                p.id, current_size.width, current_size.height
-                                            );
-                                        } else {
-                                            p.first_frame_painted = true;
-                                            p.frame_seq = p.frame_seq.wrapping_add(1);
-                                        }
-                                    }
-                                    p.needs_repaint = false;
-                                    // Re-arm after paint so Servo can notify the next frame
-                                    // (NewFrameReady no longer re-arms — avoids user-event livelock).
-                                    p.ready_to_repaint.store(true, Ordering::SeqCst);
+                                    continue;
+                                }
+                                if paint_servo_pane(p, &instance.gl) {
+                                    overlay_painted = true;
                                 }
                             }
 
@@ -5822,20 +6516,25 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 }
                             }
 
-                            // Always import nest DMA-BUFs before composite. Skipping while
-                            // overlay_dirty left the mailbox on a stale sample then jumped
-                            // on the next gate (hitch / one-frame rewind feel).
+                            // Always import nest DMA-BUFs before composite, UNLESS `scene_tex`
+                            // already holds an unswapped SoftFifo frame (Deferred or Missed).
+                            // Pumping over an unswapped frame would discard it and cause 30fps skips.
                             #[cfg(target_os = "linux")]
-                            if let Some(ref ws) = instance.nested_compositor {
-                                let mut server = ws.lock();
-                                let dirty_panes = server.pump_frames(&instance.gl);
-                                for pid in dirty_panes {
-                                    if let Some(p) = instance.panes.get_mut(&pid) {
-                                        p.is_dirty = true;
-                                        // scene_needs_present keys off frame_seq — without
-                                        // this, imported DMA-BUFs update the slot texture but
-                                        // the host skips composite/present until a resize.
-                                        p.frame_seq = p.frame_seq.wrapping_add(1);
+                            let hold_unswapped_scene = instance.scene_ready_for_swap
+                                && crate::pacing::soft_fifo_enforced(instance);
+                            #[cfg(target_os = "linux")]
+                            if !hold_unswapped_scene {
+                                if let Some(ref ws) = instance.nested_compositor {
+                                    let mut server = ws.lock();
+                                    let dirty_panes = server.pump_frames(&instance.gl);
+                                    for pid in dirty_panes {
+                                        if let Some(p) = instance.panes.get_mut(&pid) {
+                                            p.is_dirty = true;
+                                            // scene_needs_present keys off frame_seq — without
+                                            // this, imported DMA-BUFs update the slot texture but
+                                            // the host skips composite/present until a resize.
+                                            p.frame_seq = p.frame_seq.wrapping_add(1);
+                                        }
                                     }
                                 }
                             }
@@ -5937,6 +6636,26 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                                 }),
                                             );
                                         }
+                                    }
+                                }
+                                if instance.game_activity_probe.is_enabled() {
+                                    let _ = instance.rendering_context.make_current();
+                                    let primary_frame_counter = instance
+                                        .primary_game_pane
+                                        .as_ref()
+                                        .and_then(|id| instance.panes.get(id))
+                                        .and_then(|p| p.external_surface_slot.as_ref())
+                                        .map(|slot| slot.lock().frame_counter);
+                                    if let Some(signals) = instance
+                                        .game_activity_probe
+                                        .poll_or_decay(&instance.gl, primary_frame_counter)
+                                    {
+                                        push_host_ipc(
+                                            &self.callback,
+                                            &uuid,
+                                            "atrium-game-activity",
+                                            serde_json::json!(signals),
+                                        );
                                     }
                                 }
                             }
@@ -6085,17 +6804,58 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 let active_h = instance.active_window_size.height.max(1);
 
                                 #[cfg(target_os = "linux")]
-                                let draw_t0 = pacing_diag.then(std::time::Instant::now);
+                                let overlay_has_unpresented_frame = overlay_painted
+                                    || instance.panes.values().any(|p| {
+                                        (p.is_visible || p.pending_visible)
+                                            && Some(&p.id) != instance.primary_game_pane.as_ref()
+                                            && p.frame_seq != p.last_presented_seq
+                                    });
+                                #[cfg(target_os = "linux")]
+                                let skip_unswapped_recomposite = hold_unswapped_scene
+                                    && instance.scene_tex.is_some()
+                                    && !_flip_occurred
+                                    && !instance.force_scene_repaint
+                                    && instance.last_presented_window_size == Some(window_size)
+                                    && !overlay_has_unpresented_frame
+                                    && preflight_remote_frames.is_empty();
+                                #[cfg(target_os = "linux")]
+                                let hold_blit = skip_unswapped_recomposite
+                                    || (crate::pacing::wants_fixed_hold_cadence(instance)
+                                        && !crate::pacing::primary_has_unpresented_frame(instance)
+                                        && !overlay_has_unpresented_frame
+                                        && instance.scene_tex.is_some());
+                                #[cfg(not(target_os = "linux"))]
+                                let hold_blit = false;
+
+                                #[cfg(target_os = "linux")]
+                                let draw_t0 = Some(std::time::Instant::now());
                                 gl::ensure_textures(instance, active_w, active_h);
-                                let composite_remotes = gl::composite_panes_to_scene(
-                                    instance,
-                                    active_w,
-                                    active_h,
-                                    scale_factor,
-                                    is_transaction_pending,
-                                    transaction_complete,
-                                    &pending_hides,
-                                );
+                                let composite_remotes = if hold_blit {
+                                    gl::CompositeRemoteResult::default()
+                                } else {
+                                    let res = gl::composite_panes_to_scene(
+                                        instance,
+                                        active_w,
+                                        active_h,
+                                        scale_factor,
+                                        is_transaction_pending,
+                                        transaction_complete,
+                                        &pending_hides,
+                                    );
+                                    #[cfg(target_os = "linux")]
+                                    if crate::pacing::fixed_software_fifo(instance) {
+                                        instance.scene_ready_for_swap = true;
+                                    }
+                                    res
+                                };
+                                #[cfg(target_os = "linux")]
+                                if let Some(t0) = draw_t0 {
+                                    if !hold_blit {
+                                        crate::pacing::note_composite_ms(
+                                            t0.elapsed().as_secs_f32() * 1000.0,
+                                        );
+                                    }
+                                }
                                 let mut remotes_updated = composite_remotes.remotes_with_new_frames;
                                 for id in preflight_remote_frames {
                                     if !remotes_updated.contains(&id) {
@@ -6134,12 +6894,12 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     gl::ack_presented_scene(instance, window_size);
                                     // Nested clients pace to real host presents only.
                                     #[cfg(target_os = "linux")]
+                                    let jit_release_at_ns =
+                                        crate::pacing::compute_frame_done_release_ns(instance);
+                                    #[cfg(target_os = "linux")]
+                                    let retire_t0 = pacing_diag.then(std::time::Instant::now);
+                                    #[cfg(target_os = "linux")]
                                     if let Some(ref ws) = instance.nested_compositor {
-                                        let now_ms = (std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_millis()
-                                            & 0xFFFFFFFF) as u32;
                                         let mut server = ws.lock();
                                         // A new seq retires every older wl_buffer in this
                                         // present, after the fence that covers its last
@@ -6150,18 +6910,107 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                         // wl_callback.done runs.
                                         let presented = server.take_frames_awaiting_present();
                                         let retire = !presented.is_empty();
-                                        if !retire || gl::wait_retired_sample_fence(&instance.gl) {
+                                        let retire_ok =
+                                            !retire || gl::wait_retired_sample_fence(&instance.gl);
+                                        if retire_ok {
                                             for (surface_id, seq) in presented {
                                                 server.note_frame_presented(surface_id, seq);
                                             }
+                                            // Callback after the retire fence, scheduled JIT on
+                                            // the Wayland thread to align input poll with frame start.
+                                            server.schedule_frame_done(jit_release_at_ns);
                                         } else {
                                             server.restore_frames_awaiting_present(presented);
                                         }
-                                        server.notify_frame_done(now_ms);
+                                        // Always promote current_fence -> retired_fence on a real
+                                        // swap, even if wait_retired_sample_fence timed out, so a
+                                        // transient GPU hang cannot freeze explicit sync.
+                                        gl::promote_vsync_sample_fence(&instance.gl);
                                         // Gamescope Fixed: keep previous dmabuf through the
                                         // spare vblank. Next commit retires it via the slot.
                                         if !crate::pacing::defer_nest_buffer_release(instance) {
                                             server.release_previous_buffer();
+                                        }
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    let retire_ms = retire_t0
+                                        .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+                                        .unwrap_or(0.0);
+                                    // Post-swap HUD/Servo paint: paint at most 1 *visible* Servo pane
+                                    // when refresh-adaptive budget remains, or once deferred past
+                                    // POST_SWAP_OVERLAY_MAX_DEFER_MS so slow swaps cannot starve
+                                    // steady HUD updates (e.g. 4 Hz telemetry).
+                                    #[cfg(target_os = "linux")]
+                                    let post_servo_t0 = pacing_diag.then(std::time::Instant::now);
+                                    if defer_servo_post_swap {
+                                        #[cfg(target_os = "linux")]
+                                        let budget_ok = {
+                                            let min_budget_ms =
+                                                crate::pacing::compute_post_swap_overlay_min_budget_ms(
+                                                    instance.refresh_rate_millihertz,
+                                                );
+                                            !crate::pacing::soft_fifo_enforced(instance)
+                                                || crate::pacing::soft_fifo_budget_ms()
+                                                    .map_or(true, |ms| ms >= min_budget_ms)
+                                        };
+                                        #[cfg(not(target_os = "linux"))]
+                                        let budget_ok = true;
+                                        let max_defer = std::time::Duration::from_millis(
+                                            crate::pacing::POST_SWAP_OVERLAY_MAX_DEFER_MS,
+                                        );
+                                        let mut post_painted = false;
+                                        for p in instance.panes.values_mut() {
+                                            let overdue = p
+                                                .needs_repaint_since
+                                                .is_some_and(|t| t.elapsed() >= max_defer);
+                                            if !p.is_remote
+                                                && (p.is_visible || p.pending_visible)
+                                                && p.needs_repaint
+                                                && (budget_ok || overdue)
+                                            {
+                                                if paint_servo_pane(p, &instance.gl) {
+                                                    post_painted = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if post_painted {
+                                            let _ = instance.rendering_context.make_current();
+                                        }
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    if pacing_diag {
+                                        let post_servo_ms = post_servo_t0
+                                            .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+                                            .unwrap_or(0.0);
+                                        if retire_ms >= 3.0 || post_servo_ms >= 4.0 {
+                                            nest_host_diag(&format!(
+                                                "post-swap stall retire={retire_ms:.2}ms post_servo={post_servo_ms:.2}ms"
+                                            ));
+                                        }
+                                    }
+                                } else if gl::take_present_held() {
+                                    #[cfg(target_os = "linux")]
+                                    crate::pacing::note_jit_vblank_miss();
+                                    // Flip missed this vblank. Keep `scene_ready_for_swap` set
+                                    // so the next vblank swaps this frame instead of overwriting
+                                    // it. Release only buffers older than the one on screen, and
+                                    // only send FrameDone if no newly-popped frame is waiting
+                                    // (so we don't pull the game +1 frame out of phase).
+                                    #[cfg(target_os = "linux")]
+                                    if let Some(ref ws) = instance.nested_compositor {
+                                        if gl::wait_retired_sample_fence(&instance.gl) {
+                                            let now_ms = (std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_millis()
+                                                & 0xFFFFFFFF)
+                                                as u32;
+                                            let server = ws.lock();
+                                            server.release_retired_holds();
+                                            if !server.has_frames_awaiting_present() {
+                                                server.notify_frame_done(now_ms);
+                                            }
                                         }
                                     }
                                 }
@@ -6236,6 +7085,12 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 }
                             } else {
                                 trace!("Rust: [Lifecycle] RedrawRequested skip present (no damage)");
+                                #[cfg(target_os = "linux")]
+                                if crate::pacing::soft_fifo_enforced(instance)
+                                    && !instance.scene_ready_for_swap
+                                {
+                                    crate::pacing::clear_soft_fifo_gate_publish();
+                                }
                                 // Do NOT FrameDone on skip — that free-runs nested clients.
                                 #[cfg(target_os = "linux")]
                                 if pacing_diag
@@ -6409,13 +7264,13 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             }
                             let game_motion = instance.primary_game_pane.as_ref().and_then(|game_id| {
                                 let pane = instance.panes.get(game_id)?;
-                                let ws = pane.external_wayland_server.as_ref()?;
+                                let input = pane.external_wayland_input.as_ref()?;
                                 let (tx, ty) =
                                     nest_pointer_coords(instance, pane, point, scale_factor);
-                                Some((game_id.clone(), ws.clone(), tx, ty))
+                                Some((game_id.clone(), input.clone(), tx, ty))
                             });
-                            if let Some((game_id, ws, tx, ty)) = game_motion {
-                                ws.lock().send_pointer_motion_to_pane(&game_id, tx, ty);
+                            if let Some((game_id, input, tx, ty)) = game_motion {
+                                input.send_pointer_motion_to_pane(&game_id, tx, ty);
                                 // Re-wear game shoes when a host grip cleared nested_cursor_applied
                                 // (nest_sync on nested_cursor would restore stale Discord ColResize).
                                 if !instance.nested_cursor_applied {
@@ -6450,16 +7305,16 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 let drag_layout = instance.panes.get(pane_id).map(|p| {
                                     (
                                         nest_pane_hit_rect(instance, p, scale_factor),
-                                        p.external_wayland_server.as_ref().map(|ws| {
+                                        p.external_wayland_input.as_ref().map(|input| {
                                             let (tx, ty) =
                                                 nest_pointer_coords(instance, p, point, scale_factor);
-                                            (ws.clone(), tx, ty)
+                                            (input.clone(), tx, ty)
                                         }),
                                     )
                                 });
                                 #[cfg(target_os = "linux")]
-                                if let Some((_, Some((ws, tx, ty)))) = drag_layout.as_ref() {
-                                    ws.lock().send_pointer_motion_to_pane(pane_id, *tx, *ty);
+                                if let Some((_, Some((input, tx, ty)))) = drag_layout.as_ref() {
+                                    input.send_pointer_motion_to_pane(pane_id, *tx, *ty);
                                     return;
                                 }
                                 if let Some(pane) = instance.panes.get_mut(pane_id) {
@@ -6643,7 +7498,13 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     Point2D::new(point.x - px, point.y - py);
 
                                 #[cfg(target_os = "linux")]
-                                if let Some(ref ws) = pane.external_wayland_server {
+                                if let Some(ref input) = pane.external_wayland_input {
+                                    input.send_pointer_motion_to_pane(
+                                        &pane.id,
+                                        translated_point.x as f64,
+                                        translated_point.y as f64,
+                                    );
+                                } else if let Some(ref ws) = pane.external_wayland_server {
                                     let server = ws.lock();
                                     server.send_pointer_motion_to_pane(
                                         &pane.id,
@@ -6709,14 +7570,14 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 #[cfg(target_os = "linux")]
                                 {
                                     let external_motion = instance.panes.get(&hover_id).and_then(|pane| {
-                                        pane.external_wayland_server.as_ref().map(|ws| {
+                                        pane.external_wayland_input.as_ref().map(|input| {
                                             let (tx, ty) =
                                                 nest_pointer_coords(instance, pane, point, scale_factor);
-                                            (ws.clone(), tx, ty)
+                                            (input.clone(), tx, ty)
                                         })
                                     });
-                                    if let Some((ws, tx, ty)) = external_motion {
-                                        ws.lock().send_pointer_motion_to_pane(&hover_id, tx, ty);
+                                    if let Some((input, tx, ty)) = external_motion {
+                                        input.send_pointer_motion_to_pane(&hover_id, tx, ty);
                                         instance.hover_pane_id = Some(hover_id.clone());
                                         instance.active_pane_id = hover_id;
                                         return;
@@ -6775,9 +7636,33 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
 
                         #[cfg(target_os = "linux")]
                         if instance.game_mode {
+                            let evdev = winit_mouse_button_evdev(button);
+                            // While grabbed & evdev_mouse is supplying hardware mouse motion,
+                            // evdev_mouse also emits BTN_LEFT..=BTN_TASK atomically with delta.
+                            if instance.host_pointer_grabbed
+                                && crate::evdev_mouse::is_supplying_mouse()
+                                && (0x110..=0x117).contains(&evdev)
+                            {
+                                return;
+                            }
                             if let Some(ref game_id) = instance.primary_game_pane {
                                 if let Some(pane) = instance.panes.get(game_id) {
-                                    if let Some(ref ws) = pane.external_wayland_server {
+                                    if let Some(ref input) = pane.external_wayland_input {
+                                        let (x, y) = nest_pointer_coords(
+                                            instance,
+                                            pane,
+                                            instance.last_mouse_pos,
+                                            scale_factor,
+                                        );
+                                        input.send_pointer_button_to_pane(
+                                            game_id,
+                                            x,
+                                            y,
+                                            evdev,
+                                            is_pressed,
+                                        );
+                                        return;
+                                    } else if let Some(ref ws) = pane.external_wayland_server {
                                         let (x, y) = nest_pointer_coords(
                                             instance,
                                             pane,
@@ -6788,7 +7673,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                             game_id,
                                             x,
                                             y,
-                                            winit_mouse_button_evdev(button),
+                                            evdev,
                                             is_pressed,
                                         );
                                         return;
@@ -6810,6 +7695,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             }
                             nest_route_mouse_button(
                                 instance,
+                                event_loop,
                                 &uuid,
                                 button,
                                 is_pressed,
@@ -7005,14 +7891,14 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             let pointer_layout = instance.panes.get(&pane_id).map(|p| {
                                 (
                                     nest_pane_hit_rect(instance, p, scale_factor),
-                                    p.external_wayland_server.as_ref().map(|ws| {
+                                    p.external_wayland_input.as_ref().map(|input| {
                                         let (x, y) = nest_pointer_coords(
                                             instance,
                                             p,
                                             instance.last_mouse_pos,
                                             scale_factor,
                                         );
-                                        (ws.clone(), x, y)
+                                        (input.clone(), x, y)
                                     }),
                                 )
                             });
@@ -7124,10 +8010,10 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 }
 
                                 #[cfg(target_os = "linux")]
-                                if let Some((ws, x, y)) =
+                                if let Some((input, x, y)) =
                                     pointer_layout.as_ref().and_then(|(_, ext)| ext.clone())
                                 {
-                                    ws.lock().send_pointer_button_to_pane(
+                                    input.send_pointer_button_to_pane(
                                         &pane_id,
                                         x,
                                         y,
@@ -7225,7 +8111,25 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         if instance.game_mode {
                             if let Some(ref game_id) = instance.primary_game_pane {
                                 if let Some(pane) = instance.panes.get(game_id) {
-                                    if let Some(ref ws) = pane.external_wayland_server {
+                                    if let Some(ref input) = pane.external_wayland_input {
+                                        let (mx, my) = nest_pointer_coords(
+                                            instance,
+                                            pane,
+                                            instance.last_mouse_pos,
+                                            scale_factor,
+                                        );
+                                        input.send_pointer_axis_to_pane(
+                                            game_id,
+                                            mx,
+                                            my,
+                                            nest_h,
+                                            nest_v,
+                                            nest_v120_h,
+                                            nest_v120_v,
+                                            nest_wheel,
+                                        );
+                                        return;
+                                    } else if let Some(ref ws) = pane.external_wayland_server {
                                         let (mx, my) = nest_pointer_coords(
                                             instance,
                                             pane,
@@ -7259,7 +8163,26 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             .map(|p| p.id.clone())
                             {
                                 if let Some(pane) = instance.panes.get(&target_id) {
-                                    if let Some(ref ws) = pane.external_wayland_server {
+                                    if let Some(ref input) = pane.external_wayland_input {
+                                        let (mx, my) = nest_pointer_coords(
+                                            instance,
+                                            pane,
+                                            instance.last_mouse_pos,
+                                            scale_factor,
+                                        );
+                                        input.send_pointer_axis_to_pane(
+                                            &target_id,
+                                            mx,
+                                            my,
+                                            nest_h,
+                                            nest_v,
+                                            nest_v120_h,
+                                            nest_v120_v,
+                                            nest_wheel,
+                                        );
+                                        instance.window.request_redraw();
+                                        return;
+                                    } else if let Some(ref ws) = pane.external_wayland_server {
                                         let (mx, my) = nest_pointer_coords(
                                             instance,
                                             pane,
@@ -7356,14 +8279,14 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             let wheel_layout = instance.panes.get(&pane_id).map(|p| {
                                 (
                                     nest_pane_hit_rect(instance, p, scale_factor),
-                                    p.external_wayland_server.as_ref().map(|ws| {
+                                    p.external_wayland_input.as_ref().map(|input| {
                                         let (mx, my) = nest_pointer_coords(
                                             instance,
                                             p,
                                             instance.last_mouse_pos,
                                             scale_factor,
                                         );
-                                        (ws.clone(), mx, my)
+                                        (input.clone(), mx, my)
                                     }),
                                 )
                             });
@@ -7378,10 +8301,10 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 let mut translated_point: Point2D<f32, DevicePixel> =
                                     Point2D::new(instance.last_mouse_pos.x - px, instance.last_mouse_pos.y - py);
                                 #[cfg(target_os = "linux")]
-                                if let Some((ws, mx, my)) =
+                                if let Some((input, mx, my)) =
                                     wheel_layout.as_ref().and_then(|(_, ext)| ext.clone())
                                 {
-                                    ws.lock().send_pointer_axis_to_pane(
+                                    input.send_pointer_axis_to_pane(
                                         &pane_id,
                                         mx,
                                         my,
@@ -7422,6 +8345,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                         servo::WebViewPoint::Device(translated_point)
                                     )));
                                     pane.needs_repaint = true;
+                                    pane.needs_repaint_since.get_or_insert_with(std::time::Instant::now);
                                 }
                                 #[cfg(not(target_os = "linux"))]
                                 {
@@ -7431,6 +8355,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                         servo::WebViewPoint::Device(translated_point),
                                     )));
                                     pane.needs_repaint = true;
+                                    pane.needs_repaint_since.get_or_insert_with(std::time::Instant::now);
                                 }
                                 instance.window.request_redraw();
                             }
@@ -7556,19 +8481,87 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         if let Some(pane_id) = target_id {
                             #[cfg(target_os = "linux")]
                             let touch_layout = instance.panes.get(&pane_id).map(|p| {
-                                (
-                                    nest_pane_hit_rect(instance, p, scale_factor),
-                                    p.external_wayland_server.as_ref().map(|ws| {
-                                        let (mx, my) = nest_pointer_coords(
+                                let ext = if p.external_wayland_input.is_some()
+                                    || p.external_wayland_server.is_some()
+                                {
+                                    let (mx, my) =
+                                        nest_pointer_coords(instance, p, point, scale_factor);
+                                    Some((
+                                        p.external_wayland_input.clone(),
+                                        p.external_wayland_server.clone(),
+                                        mx,
+                                        my,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                (nest_pane_hit_rect(instance, p, scale_factor), ext)
+                            });
+
+                            #[cfg(target_os = "linux")]
+                            if let Some((ext_input, ext_ws, mx, my)) =
+                                touch_layout.as_ref().and_then(|(_, ext)| ext.clone())
+                            {
+                                let is_down = touch.phase == winit::event::TouchPhase::Started;
+                                let is_up = touch.phase == winit::event::TouchPhase::Ended
+                                    || touch.phase == winit::event::TouchPhase::Cancelled;
+                                if let Some(ref input) = ext_input {
+                                    input.send_pointer_motion_to_pane(&pane_id, mx, my);
+                                } else if let Some(ref ws) = ext_ws {
+                                    ws.lock().send_pointer_motion_to_pane(&pane_id, mx, my);
+                                }
+                                instance.last_overlay_pointer = Some((pane_id.clone(), mx, my));
+                                const BTN_LEFT: u32 = 0x110;
+                                if is_down {
+                                    if !instance
+                                        .pressed_external_buttons
+                                        .iter()
+                                        .any(|(id, b)| id == &pane_id && *b == BTN_LEFT)
+                                    {
+                                        instance
+                                            .pressed_external_buttons
+                                            .push((pane_id.clone(), BTN_LEFT));
+                                        if let Some(ref input) = ext_input {
+                                            input.send_pointer_button_to_pane(
+                                                &pane_id, mx, my, BTN_LEFT, true,
+                                            );
+                                        } else if let Some(ref ws) = ext_ws {
+                                            ws.lock().send_pointer_button_to_pane(
+                                                &pane_id, mx, my, BTN_LEFT, true,
+                                            );
+                                        }
+                                    }
+                                } else if is_up
+                                    && !instance.active_touches.values().any(|id| id == &pane_id)
+                                {
+                                    instance
+                                        .pressed_external_buttons
+                                        .retain(|(id, b)| !(id == &pane_id && *b == BTN_LEFT));
+                                    if let Some(ref input) = ext_input {
+                                        input.send_pointer_button_to_pane(
+                                            &pane_id, mx, my, BTN_LEFT, false,
+                                        );
+                                    } else if let Some(ref ws) = ext_ws {
+                                        ws.lock().send_pointer_button_to_pane(
+                                            &pane_id, mx, my, BTN_LEFT, false,
+                                        );
+                                    }
+                                    if nest_in_overlay_input_mode(instance)
+                                        && instance.pressed_external_buttons.is_empty()
+                                        && instance.active_touches.is_empty()
+                                    {
+                                        nest_route_cursor_moved(
                                             instance,
-                                            p,
+                                            event_loop,
+                                            &uuid,
                                             point,
                                             scale_factor,
                                         );
-                                        (ws.clone(), mx, my)
-                                    }),
-                                )
-                            });
+                                    }
+                                }
+                                instance.window.request_redraw();
+                                return;
+                            }
 
                             if let Some(pane) = instance.panes.get_mut(&pane_id) {
                                 #[cfg(target_os = "linux")]
@@ -7581,36 +8574,6 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
 
                                 let mut translated_point: Point2D<f32, DevicePixel> =
                                     Point2D::new(point.x - px, point.y - py);
-
-                                #[cfg(target_os = "linux")]
-                                if let Some((ws, mx, my)) =
-                                    touch_layout.as_ref().and_then(|(_, ext)| ext.clone())
-                                {
-                                    let is_down = touch.phase == winit::event::TouchPhase::Started;
-                                    let is_up = touch.phase == winit::event::TouchPhase::Ended
-                                        || touch.phase == winit::event::TouchPhase::Cancelled;
-                                    ws.lock().send_pointer_motion_to_pane(&pane_id, mx, my);
-                                    const BTN_LEFT: u32 = 0x110;
-                                    if is_down {
-                                        ws.lock().send_pointer_button_to_pane(
-                                            &pane_id,
-                                            mx,
-                                            my,
-                                            BTN_LEFT,
-                                            true,
-                                        );
-                                    } else if is_up {
-                                        ws.lock().send_pointer_button_to_pane(
-                                            &pane_id,
-                                            mx,
-                                            my,
-                                            BTN_LEFT,
-                                            false,
-                                        );
-                                    }
-                                    instance.window.request_redraw();
-                                    return;
-                                }
 
                                 if pane.is_remote {
                                     if let Some(ref consumer) = pane.remote_consumer {
@@ -7655,6 +8618,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                         TouchPointerType::Touch,
                                     )));
                                     pane.needs_repaint = true;
+                                    pane.needs_repaint_since.get_or_insert_with(std::time::Instant::now);
                                 }
                                 #[cfg(not(target_os = "linux"))]
                                 {
@@ -7696,12 +8660,20 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     WindowEvent::Focused(focused) => {
                         if let Some(instance) = self.windows.get_mut(&uuid) {
                             instance.os_focused = focused;
+                            #[cfg(target_os = "linux")]
+                            nest_sync_evdev_mouse_capture(instance);
                             sync_minimized_from_os(instance);
                             apply_refresh_policy(instance);
                             if !focused {
                                 // Keep current dragged geometry; drop capture so a missed
-                                // mouse-up cannot leave the seam stuck.
+                                // mouse-up cannot leave the seam or nested button stuck.
                                 instance.cancel_gutter_drag_keep();
+                                #[cfg(target_os = "linux")]
+                                nest_release_all_external_buttons(
+                                    instance,
+                                    instance.window.scale_factor() as f32,
+                                );
+                                #[cfg(not(target_os = "linux"))]
                                 instance.active_touches.clear();
                             }
                             // Kick a redraw so focused remotes resume at full rate immediately.
@@ -7818,6 +8790,22 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             instance.window.set_cursor(winit::window::CursorIcon::Default);
                         }
                     },
+                    WindowEvent::Ime(ime) => {
+                        #[cfg(target_os = "linux")]
+                        if nest_in_overlay_input_mode(instance) {
+                            match ime {
+                                // Enter registers the text-input object after the
+                                // first enable, so the cursor rect has to be sent again.
+                                winit::event::Ime::Enabled => {
+                                    nest_set_overlay_text_input(instance, true);
+                                }
+                                winit::event::Ime::Commit(text) => {
+                                    nest_forward_overlay_text(instance, &text);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     WindowEvent::KeyboardInput {
                         event,
                         is_synthetic,
@@ -7900,6 +8888,11 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
 
                         #[cfg(target_os = "linux")]
                         if instance.game_mode {
+                            // Auto-heal focus flag if Gamescope delivers game keys without Focused(true).
+                            if !instance.os_focused && is_gamescope_session() {
+                                instance.os_focused = true;
+                                nest_sync_evdev_mouse_capture(instance);
+                            }
                             // Wayland clients repeat locally via wl_keyboard.repeat_info.
                             // Forwarding winit repeats → duplicated characters.
                             if event.repeat {
@@ -7907,7 +8900,19 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             }
                             if let Some(ref game_id) = instance.primary_game_pane {
                                 if let Some(pane) = instance.panes.get(game_id) {
-                                    if let Some(ref ws) = pane.external_wayland_server {
+                                    if let Some(ref input) = pane.external_wayland_input {
+                                        use winit::platform::scancode::PhysicalKeyExtScancode;
+                                        if let Some(scancode) = event.physical_key.to_scancode() {
+                                            let is_pressed =
+                                                event.state == winit::event::ElementState::Pressed;
+                                            input.send_keyboard_to_pane(
+                                                game_id,
+                                                scancode + 8,
+                                                is_pressed,
+                                            );
+                                        }
+                                        return;
+                                    } else if let Some(ref ws) = pane.external_wayland_server {
                                         use winit::platform::scancode::PhysicalKeyExtScancode;
                                         if let Some(scancode) = event.physical_key.to_scancode() {
                                             let is_pressed = event.state == winit::event::ElementState::Pressed;
@@ -7972,7 +8977,23 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         if let Some(ref keyboard_pane_id) = keyboard_pane_id {
                             if let Some(pane) = instance.panes.get(keyboard_pane_id) {
                                 #[cfg(target_os = "linux")]
-                                if let Some(ref ws) = pane.external_wayland_server {
+                                if let Some(ref input) = pane.external_wayland_input {
+                                    // Same as game mode: client-side repeat only.
+                                    if event.repeat {
+                                        return;
+                                    }
+                                    use winit::platform::scancode::PhysicalKeyExtScancode;
+                                    if let Some(scancode) = event.physical_key.to_scancode() {
+                                        let is_pressed =
+                                            event.state == winit::event::ElementState::Pressed;
+                                        input.send_keyboard_to_pane(
+                                            &pane.id,
+                                            scancode + 8,
+                                            is_pressed,
+                                        );
+                                    }
+                                    return;
+                                } else if let Some(ref ws) = pane.external_wayland_server {
                                     // Same as game mode: client-side repeat only.
                                     if event.repeat {
                                         return;
@@ -8037,3 +9058,126 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
 // ------------------------------------------------------------------
 // APP STRUCT - Manages global event loop
 // ------------------------------------------------------------------
+
+#[cfg(test)]
+mod flatpak_rpc_tests {
+    use super::{bridge_flatpak_discord_ipc, extract_flatpak_app_id};
+
+    fn make_temp_dir(prefix: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{}-{}-{}", prefix, std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
+
+    #[test]
+    fn extract_flatpak_app_id_skips_run_and_flags() {
+        let args: Vec<String> = vec![
+            "run".into(),
+            "--filesystem=/tmp/lotus-nest-1-2".into(),
+            "--env=XDG_RUNTIME_DIR=/tmp/lotus-nest-1-2".into(),
+            "--talk-name=org.freedesktop.Notifications".into(),
+            "com.discordapp.Discord".into(),
+            "--multi-instance".into(),
+        ];
+        assert_eq!(extract_flatpak_app_id(&args), Some("com.discordapp.Discord"));
+
+        let vesktop: Vec<String> = vec![
+            "run".into(),
+            "--env=TZ=America/Chicago".into(),
+            "dev.vencord.Vesktop".into(),
+            "--no-sandbox".into(),
+        ];
+        assert_eq!(extract_flatpak_app_id(&vesktop), Some("dev.vencord.Vesktop"));
+
+        let empty: Vec<String> = vec!["info".into(), "com.discordapp.Discord".into()];
+        assert_eq!(extract_flatpak_app_id(&empty), None);
+    }
+
+    #[test]
+    fn bridge_flatpak_discord_ipc_retargets_symlink_and_clears_stale_isolated_sock() {
+        let root = make_temp_dir("lotus-fp-rpc");
+        let host_rt = root.join("host-rt");
+        let iso_rt = root.join("lotus-nest-123-456");
+        std::fs::create_dir_all(&host_rt).unwrap();
+        std::fs::create_dir_all(&iso_rt).unwrap();
+
+        let host_link = host_rt.join("discord-ipc-0");
+        let stale_app_target = host_rt.join("app/com.discordapp.Discord/discord-ipc-0");
+        std::os::unix::fs::symlink(&stale_app_target, &host_link).unwrap();
+
+        let iso_sock = iso_rt.join("discord-ipc-0");
+        std::fs::write(&iso_sock, b"stale").unwrap();
+
+        bridge_flatpak_discord_ipc("com.discordapp.Discord", &host_rt, &iso_rt);
+
+        assert!(!iso_sock.exists(), "stale isolated socket must be removed before spawn");
+        assert_eq!(std::fs::read_link(&host_link).unwrap(), iso_sock);
+
+        // Switching to a non-symlink real socket must NOT be overwritten.
+        std::fs::remove_file(&host_link).unwrap();
+        std::fs::write(&host_link, b"real-host-discord").unwrap();
+        bridge_flatpak_discord_ipc("dev.vencord.Vesktop", &host_rt, &iso_rt);
+        assert!(
+            !std::fs::symlink_metadata(&host_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "real non-symlink host socket must never be clobbered"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod overlay_drag_tests {
+    use super::{clamp_nested_pointer_coords, resolve_overlay_drag_capture};
+    use std::collections::HashMap;
+
+    #[test]
+    fn clamp_nested_pointer_coords_bounds_out_of_viewport_drags() {
+        assert_eq!(clamp_nested_pointer_coords(50.0, -25.0, 480.0, 640.0), (50.0, 0.0));
+        assert_eq!(clamp_nested_pointer_coords(-12.5, 900.0, 480.0, 640.0), (0.0, 639.0));
+        assert_eq!(clamp_nested_pointer_coords(120.5, 240.25, 480.0, 640.0), (120.5, 240.25));
+        assert_eq!(clamp_nested_pointer_coords(10.0, 10.0, 1.0, 1.0), (0.0, 0.0));
+        assert_eq!(clamp_nested_pointer_coords(-5.0, 5.0, 0.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn resolve_overlay_drag_capture_prefers_mouse_then_touch_and_ignores_primary_game() {
+        let mut touches = HashMap::new();
+        assert_eq!(
+            resolve_overlay_drag_capture(false, None, &touches, Some("game_surface")),
+            None
+        );
+
+        assert_eq!(
+            resolve_overlay_drag_capture(
+                true,
+                Some("plugin:discord-sidecar:app"),
+                &touches,
+                Some("game_surface")
+            ),
+            Some("plugin:discord-sidecar:app")
+        );
+
+        assert_eq!(
+            resolve_overlay_drag_capture(
+                true,
+                Some("game_surface"),
+                &touches,
+                Some("game_surface")
+            ),
+            None
+        );
+
+        touches.insert(1, "plugin:discord-sidecar:app".to_string());
+        assert_eq!(
+            resolve_overlay_drag_capture(false, None, &touches, Some("game_surface")),
+            Some("plugin:discord-sidecar:app")
+        );
+    }
+}
