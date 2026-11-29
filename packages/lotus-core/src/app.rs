@@ -6551,74 +6551,88 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     .ok()
                                     .and_then(|v| v.parse().ok())
                                     .unwrap_or(250);
-                                let should_send_stats = !stats_disabled
-                                    && instance.last_stats_send.map(|t| {
+                                let stats_due = instance
+                                    .last_stats_send
+                                    .map(|t| {
                                         t.elapsed()
                                             >= std::time::Duration::from_millis(stats_interval_ms)
                                     })
                                     .unwrap_or(true);
-                                if should_send_stats {
+                                let probe_enabled = instance.game_activity_probe.is_enabled();
+                                let should_send_stats = !stats_disabled && stats_due;
+                                let should_poll_probe = probe_enabled && stats_due;
+
+                                if should_send_stats || should_poll_probe {
                                     instance.last_stats_send = Some(std::time::Instant::now());
-                                    let game_stats = instance.primary_game_pane.as_ref()
-                                        .and_then(|id| instance.panes.get(id))
-                                        .and_then(|p| p.external_surface_slot.as_ref())
-                                        .map(|slot| {
-                                            let guard = slot.lock();
-                                            let mut sorted = guard.rolling_present_ms.clone();
-                                            if sorted.is_empty() {
-                                                sorted = guard.rolling_frametimes.clone();
-                                            }
-                                            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                                            let pct_low = |p: f32| -> Option<f32> {
+
+                                    let game_activity = if should_poll_probe {
+                                        let _ = instance.rendering_context.make_current();
+                                        let primary_frame_counter = instance
+                                            .primary_game_pane
+                                            .as_ref()
+                                            .and_then(|id| instance.panes.get(id))
+                                            .and_then(|p| p.external_surface_slot.as_ref())
+                                            .map(|slot| slot.lock().frame_counter);
+                                        instance
+                                            .game_activity_probe
+                                            .poll_or_decay(&instance.gl, primary_frame_counter)
+                                    } else {
+                                        None
+                                    };
+
+                                    let mut emitted_activity = false;
+                                    if should_send_stats {
+                                        let game_stats = instance.primary_game_pane.as_ref()
+                                            .and_then(|id| instance.panes.get(id))
+                                            .and_then(|p| p.external_surface_slot.as_ref())
+                                            .map(|slot| {
+                                                let guard = slot.lock();
+                                                let mut sorted = guard.rolling_present_ms.clone();
                                                 if sorted.is_empty() {
-                                                    return None;
+                                                    sorted = guard.rolling_frametimes.clone();
                                                 }
-                                                let idx = ((1.0 - p) * (sorted.len() as f32 - 1.0)).round() as usize;
-                                                let ft = sorted[idx.min(sorted.len() - 1)];
-                                                if ft > 0.0 { Some(1000.0 / ft) } else { None }
-                                            };
-                                            let commits_per_swap = guard.last_commits_per_swap;
-                                            (
-                                                guard.present_fps.max(guard.current_fps),
-                                                guard.last_frame_time_ms,
-                                                guard.frame_counter,
-                                                guard.width,
-                                                guard.height,
-                                                pct_low(0.01),
-                                                pct_low(0.001),
-                                                guard.ingest_fps,
-                                                commits_per_swap,
-                                            )
-                                        });
-                                    if let Some((
-                                        fps,
-                                        frametime_ms,
-                                        total_frames,
-                                        width,
-                                        height,
-                                        fps_1_low,
-                                        fps_01_low,
-                                        fps_ingest,
-                                        commits_per_swap,
-                                    )) = game_stats
-                                    {
-                                        // Always push — even fps==0 — so the HUD can show surface size
-                                        // once frames exist (frame_counter > 0).
-                                        if total_frames > 0 || fps > 0.0 || width > 0 {
-                                            let refresh_hz =
-                                                instance.refresh_rate_millihertz as f32 / 1000.0;
-                                            let activity =
-                                                crate::pacing::present_activity(instance);
-                                            // Host IPC — not Servo WS. Routing stats through
-                                            // the shell renderer (~10Hz) climbed anon RSS
-                                            // (~15MB/min) via MozJS; nest-hotkey already
-                                            // uses this path. Node listens on
-                                            // atrium-forward-stats (same as the old shell hop).
-                                            push_host_ipc(
-                                                &self.callback,
-                                                &uuid,
-                                                "atrium-forward-stats",
-                                                serde_json::json!({
+                                                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                                                let pct_low = |p: f32| -> Option<f32> {
+                                                    if sorted.is_empty() {
+                                                        return None;
+                                                    }
+                                                    let idx = ((1.0 - p) * (sorted.len() as f32 - 1.0)).round() as usize;
+                                                    let ft = sorted[idx.min(sorted.len() - 1)];
+                                                    if ft > 0.0 { Some(1000.0 / ft) } else { None }
+                                                };
+                                                let commits_per_swap = guard.last_commits_per_swap;
+                                                (
+                                                    guard.present_fps.max(guard.current_fps),
+                                                    guard.last_frame_time_ms,
+                                                    guard.frame_counter,
+                                                    guard.width,
+                                                    guard.height,
+                                                    pct_low(0.01),
+                                                    pct_low(0.001),
+                                                    guard.ingest_fps,
+                                                    commits_per_swap,
+                                                )
+                                            });
+                                        if let Some((
+                                            fps,
+                                            frametime_ms,
+                                            total_frames,
+                                            width,
+                                            height,
+                                            fps_1_low,
+                                            fps_01_low,
+                                            fps_ingest,
+                                            commits_per_swap,
+                                        )) = game_stats
+                                        {
+                                            // Always push — even fps==0 — so the HUD can show surface size
+                                            // once frames exist (frame_counter > 0).
+                                            if total_frames > 0 || fps > 0.0 || width > 0 {
+                                                let refresh_hz =
+                                                    instance.refresh_rate_millihertz as f32 / 1000.0;
+                                                let activity =
+                                                    crate::pacing::present_activity(instance);
+                                                let mut payload = serde_json::json!({
                                                     "fps": fps,
                                                     "frametime_ms": frametime_ms,
                                                     "total_frames": total_frames,
@@ -6633,29 +6647,35 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                                     "pacing_activity": crate::pacing::activity_label(activity),
                                                     "soft_fifo": crate::pacing::fixed_software_fifo(instance),
                                                     "hold_cadence": crate::pacing::wants_fixed_hold_cadence(instance),
-                                                }),
-                                            );
+                                                });
+                                                if let Some(ref signals) = game_activity {
+                                                    payload["game_activity"] =
+                                                        serde_json::json!(signals);
+                                                    emitted_activity = true;
+                                                }
+                                                // Host IPC — not Servo WS. Routing stats through
+                                                // the shell renderer (~10Hz) climbed anon RSS
+                                                // (~15MB/min) via MozJS; nest-hotkey already
+                                                // uses this path. Node listens on
+                                                // atrium-forward-stats (same as the old shell hop).
+                                                push_host_ipc(
+                                                    &self.callback,
+                                                    &uuid,
+                                                    "atrium-forward-stats",
+                                                    payload,
+                                                );
+                                            }
                                         }
                                     }
-                                }
-                                if instance.game_activity_probe.is_enabled() {
-                                    let _ = instance.rendering_context.make_current();
-                                    let primary_frame_counter = instance
-                                        .primary_game_pane
-                                        .as_ref()
-                                        .and_then(|id| instance.panes.get(id))
-                                        .and_then(|p| p.external_surface_slot.as_ref())
-                                        .map(|slot| slot.lock().frame_counter);
-                                    if let Some(signals) = instance
-                                        .game_activity_probe
-                                        .poll_or_decay(&instance.gl, primary_frame_counter)
-                                    {
-                                        push_host_ipc(
-                                            &self.callback,
-                                            &uuid,
-                                            "atrium-game-activity",
-                                            serde_json::json!(signals),
-                                        );
+                                    if !emitted_activity {
+                                        if let Some(signals) = game_activity {
+                                            push_host_ipc(
+                                                &self.callback,
+                                                &uuid,
+                                                "atrium-game-activity",
+                                                serde_json::json!(signals),
+                                            );
+                                        }
                                     }
                                 }
                             }

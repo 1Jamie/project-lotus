@@ -11,7 +11,7 @@ pub const PROBE_BYTES: usize = PROBE_PIXELS * 4;
 const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 const NOISE_FLOOR: f32 = 0.012;
 const ACTIVE_CELL_THRESHOLD: f32 = 0.035;
-const DEFAULT_INTERVAL_MS: u32 = 200;
+const DEFAULT_INTERVAL_MS: u32 = 250;
 const MIN_INTERVAL_MS: u32 = 100;
 const MAX_INTERVAL_MS: u32 = 2000;
 
@@ -584,6 +584,11 @@ impl GameActivityProbe {
 
         if let Some(pending) = self.pending[self.next_read].take() {
             let status = unsafe { gl.client_wait_sync(pending.fence, 0, 0) };
+            if status == glow::WAIT_FAILED {
+                unsafe { gl.delete_sync(pending.fence) };
+                self.next_read = (self.next_read + 1) % 2;
+                return None;
+            }
             let ready = status == glow::ALREADY_SIGNALED || status == glow::CONDITION_SATISFIED;
             if !ready {
                 self.pending[self.next_read] = Some(pending);
