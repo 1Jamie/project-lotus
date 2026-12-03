@@ -195,8 +195,29 @@ pub struct ExternalSurfaceSlot {
     /// When `Some((out_w, out_h))`, the surface is a splash / override-redirect
     /// window and should render centered inside the virtual output rather than stretched.
     pub center_in_output: Option<(u32, u32)>,
+    /// Client-declared `xdg_surface.set_window_geometry` `(x, y, w, h)` to crop CSD shadows.
+    pub window_geometry: Option<(i32, i32, u32, u32)>,
     /// Active `xdg_popup` child textures rendered above this pane.
     pub popups: Vec<ExternalPopupSlot>,
+}
+
+impl ExternalSurfaceSlot {
+    /// Visible content rectangle `(x, y, w, h)` inside the buffer, trimming any CSD shadow padding.
+    pub fn effective_content_rect(&self) -> (i32, i32, u32, u32) {
+        let bw = self.width.max(1);
+        let bh = self.height.max(1);
+        if let Some((gx, gy, gw, gh)) = self.window_geometry {
+            let cx = gx.clamp(0, bw as i32 - 1);
+            let cy = gy.clamp(0, bh as i32 - 1);
+            let max_w = (bw as i32 - cx).max(1) as u32;
+            let max_h = (bh as i32 - cy).max(1) as u32;
+            let cw = gw.clamp(1, max_w);
+            let ch = gh.clamp(1, max_h);
+            (cx, cy, cw, ch)
+        } else {
+            (0, 0, bw, bh)
+        }
+    }
 }
 
 impl Default for ExternalSurfaceSlot {
@@ -226,6 +247,7 @@ impl Default for ExternalSurfaceSlot {
             ingest_since_present: 0,
             last_commits_per_swap: 0.0,
             center_in_output: None,
+            window_geometry: None,
             popups: Vec::new(),
         }
     }
@@ -458,6 +480,8 @@ pub struct LotusWaylandServer {
     awaiting_present: Vec<(u32, u64)>,
     /// Active `xdg_popup` surface_id -> owning `pane_id`.
     popup_panes: std::collections::HashMap<u32, String>,
+    /// Latest `xdg_surface.set_window_geometry` per `surface_id`.
+    surface_geometries: std::collections::HashMap<u32, Option<(i32, i32, u32, u32)>>,
 }
 
 /// Gamescope-style nested render size. Defaults 1920×1080; override with
@@ -771,6 +795,7 @@ impl LotusWaylandServer {
             vsync_latches: std::collections::HashMap::new(),
             awaiting_present: Vec::new(),
             popup_panes: std::collections::HashMap::new(),
+            surface_geometries: std::collections::HashMap::new(),
         })
     }
 
@@ -1997,6 +2022,9 @@ impl LotusWaylandServer {
                     }
                 }
                 WaylandEvent::SurfaceConfigured { .. } => {}
+                WaylandEvent::SurfaceGeometry { surface_id, geometry } => {
+                    self.surface_geometries.insert(surface_id, geometry);
+                }
                 WaylandEvent::WindowCreated { pane_id, surface_id, title, app_id: _, role, width, height } => {
                     debug!("[lotus-nest] window created on pane '{}': id={}, role={}, title={:?}, {}x{}", pane_id, surface_id, role, title, width, height);
                 }
@@ -2283,6 +2311,8 @@ impl LotusWaylandServer {
                                 guard.height = imported.height;
                                 guard.y_inverted = imported.y_inverted;
                                 guard.center_in_output = center;
+                                guard.window_geometry =
+                                    self.surface_geometries.get(&surface_id).copied().flatten();
                                 (old_tex, old_image)
                             };
 
@@ -2296,6 +2326,8 @@ impl LotusWaylandServer {
                                 def_guard.height = imported.height;
                                 def_guard.y_inverted = imported.y_inverted;
                                 def_guard.center_in_output = center;
+                                def_guard.window_geometry =
+                                    self.surface_geometries.get(&surface_id).copied().flatten();
                                 if !is_splash_or_or && imported.width > 64 && imported.height > 64 {
                                     self.exit_tracker.note_primary_presented();
                                 }
@@ -2584,6 +2616,8 @@ impl LotusWaylandServer {
                         // flip_y=1). Hardcoding true left weston-terminal upside-down.
                         guard.y_inverted = false;
                         guard.center_in_output = center;
+                        guard.window_geometry =
+                            self.surface_geometries.get(&surface_id).copied().flatten();
                         prev
                     };
 
@@ -2597,6 +2631,8 @@ impl LotusWaylandServer {
                         def_guard.height = height;
                         def_guard.y_inverted = false;
                         def_guard.center_in_output = center;
+                        def_guard.window_geometry =
+                            self.surface_geometries.get(&surface_id).copied().flatten();
                         if !is_splash_or_or && width > 64 && height > 64 {
                             self.exit_tracker.note_primary_presented();
                         }

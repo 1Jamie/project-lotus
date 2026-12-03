@@ -129,6 +129,10 @@ pub enum WaylandEvent {
         data: Vec<u8>,
     },
     SurfaceConfigured { width: u32, height: u32 },
+    SurfaceGeometry {
+        surface_id: u32,
+        geometry: Option<(i32, i32, u32, u32)>,
+    },
     XwaylandReady { display_number: u32 },
     ClientConnected,
     ClientDisconnected,
@@ -259,6 +263,8 @@ pub struct LotusWaylandState {
     pub toplevel_surfaces: HashMap<u32, ToplevelSurface>,
     /// Last `(width, height)` sent in `xdg_toplevel.configure` per toplevel `surface_id`.
     pub last_toplevel_configure: HashMap<u32, (u32, u32)>,
+    /// Last `xdg_surface.set_window_geometry` rect emitted per `surface_id`.
+    pub last_surface_geometry: HashMap<u32, Option<(i32, i32, u32, u32)>>,
     pub popup_records: HashMap<u32, PopupRecord>,
     pub popup_order: Vec<u32>,
     pub swallowed_dismiss_button: Option<u32>,
@@ -468,6 +474,7 @@ impl LotusWaylandState {
             toplevels: Vec::new(),
             toplevel_surfaces: HashMap::new(),
             last_toplevel_configure: HashMap::new(),
+            last_surface_geometry: HashMap::new(),
             popup_records: HashMap::new(),
             popup_order: Vec::new(),
             swallowed_dismiss_button: None,
@@ -1236,6 +1243,19 @@ impl LotusWaylandState {
                 .geometry
                 .map(|g| (g.loc.x, g.loc.y))
                 .unwrap_or((0, 0))
+        })
+    }
+
+    fn window_geometry_rect(surface: &WlSurface) -> Option<(i32, i32, u32, u32)> {
+        with_states(surface, |states| {
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            cached.current().geometry.and_then(|g| {
+                if g.size.w > 0 && g.size.h > 0 {
+                    Some((g.loc.x, g.loc.y, g.size.w as u32, g.size.h as u32))
+                } else {
+                    None
+                }
+            })
         })
     }
 
@@ -2096,6 +2116,16 @@ impl CompositorHandler for LotusWaylandState {
         }
 
         if !is_cursor && !is_popup {
+            let win_geom = Self::window_geometry_rect(surface);
+            if self.last_surface_geometry.get(&surface_id).copied().flatten() != win_geom
+                || !self.last_surface_geometry.contains_key(&surface_id)
+            {
+                self.last_surface_geometry.insert(surface_id, win_geom);
+                let _ = self.event_sender.send(WaylandEvent::SurfaceGeometry {
+                    surface_id,
+                    geometry: win_geom,
+                });
+            }
             if let Some(top) = self.toplevel_surfaces.get(&surface_id).cloned() {
                 let pane_id = self.surface_to_pane.lock().get(&surface_id).cloned();
                 if let Some(pane_id) = pane_id {

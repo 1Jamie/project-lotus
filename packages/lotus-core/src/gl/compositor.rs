@@ -1151,6 +1151,7 @@ pub fn composite_panes_to_scene(
                     frame_counter: u64,
                     buf_w: u32,
                     buf_h: u32,
+                    content_rect: (i32, i32, u32, u32),
                     opaque: bool,
                     upscale: crate::window::HostUpscale,
                     sharpen: bool,
@@ -1241,6 +1242,7 @@ pub fn composite_panes_to_scene(
                                 })
                                 .collect()
                         };
+                        let content_rect = guard.effective_content_rect();
                         DrawPlan::ExternalSurface {
                             tex: glow::NativeTexture(tex.0),
                             target: guard.target,
@@ -1250,6 +1252,7 @@ pub fn composite_panes_to_scene(
                             frame_counter: guard.frame_counter,
                             buf_w: guard.width.max(1),
                             buf_h: guard.height.max(1),
+                            content_rect,
                             // Opaque primary blit in game mode — no blend tax (unless centered splash).
                             opaque: instance.game_mode && is_primary && centered.is_none(),
                             upscale: if centered.is_some() {
@@ -1438,6 +1441,7 @@ pub fn composite_panes_to_scene(
                     frame_counter,
                     buf_w,
                     buf_h,
+                    content_rect: (cx, cy, cw, ch),
                     opaque,
                     upscale,
                     sharpen,
@@ -1470,12 +1474,12 @@ pub fn composite_panes_to_scene(
                         let dy = oy + (oh - dh) / 2;
                         (dx, dy, dw, dh)
                     } else {
-                        // Contain-fit: scale the client buffer down to fully fit the pane
-                        // (game letterbox + Discord drawer). Never crop / spill past bounds.
+                        // Contain-fit: scale the client's visible content rect (after trimming
+                        // any CSD shadow padding) to fit the pane without spilling past bounds.
                         let pw = layout_pw.max(1) as f32;
                         let ph = layout_ph.max(1) as f32;
-                        let bw = buf_w as f32;
-                        let bh = buf_h as f32;
+                        let bw = cw.max(1) as f32;
+                        let bh = ch.max(1) as f32;
                         let pane_ar = pw / ph;
                         let buf_ar = bw / bh;
                         if (pane_ar - buf_ar).abs() < 0.02 {
@@ -1489,6 +1493,21 @@ pub fn composite_panes_to_scene(
                             let dx = layout_px + (layout_pw - dw) / 2;
                             (dx, layout_py, dw, layout_ph)
                         }
+                    };
+                    let (vp_x, vp_y, vp_w, vp_h) = if center_in_output.is_none()
+                        && (cx != 0 || cy != 0 || cw < buf_w || ch < buf_h)
+                    {
+                        let sx = dw as f32 / cw.max(1) as f32;
+                        let sy = dh as f32 / ch.max(1) as f32;
+                        let bottom_crop = (buf_h as i32 - (cy + ch as i32)).max(0);
+                        (
+                            dx - (cx as f32 * sx).round() as i32,
+                            dy - (bottom_crop as f32 * sy).round() as i32,
+                            (buf_w as f32 * sx).round().max(1.0) as i32,
+                            (buf_h as f32 * sy).round().max(1.0) as i32,
+                        )
+                    } else {
+                        (dx, dy, dw, dh)
                     };
                     // Always feed buffer size when an upscaler is selected so EASU/SGSR
                     // actually run. The old `dw > buf+1` gate silently fell back to
@@ -1569,10 +1588,14 @@ pub fn composite_panes_to_scene(
                             );
                         }
                     }
-                    draw_pane_texture_ext(
+                    draw_pane_texture_ext_clipped(
                         instance,
                         tex,
                         target,
+                        vp_x,
+                        vp_y,
+                        vp_w,
+                        vp_h,
                         dx,
                         dy,
                         dw,
@@ -1600,8 +1623,8 @@ pub fn composite_panes_to_scene(
                         );
                     }
                     if !popups.is_empty() {
-                        let sx = dw as f32 / buf_w.max(1) as f32;
-                        let sy = dh as f32 / buf_h.max(1) as f32;
+                        let sx = dw as f32 / cw.max(1) as f32;
+                        let sy = dh as f32 / ch.max(1) as f32;
                         for popup in popups {
                             let (px_gl, py_gl, pw_gl, ph_gl) = popup_gl_rect(
                                 dx,
@@ -1609,8 +1632,8 @@ pub fn composite_panes_to_scene(
                                 dh,
                                 sx,
                                 sy,
-                                popup.x,
-                                popup.y,
+                                popup.x - cx,
+                                popup.y - cy,
                                 popup.buf_w,
                                 popup.buf_h,
                             );

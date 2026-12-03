@@ -980,13 +980,14 @@ fn overlay_resize_pane_rect(
     if let Some(ref slot) = pane.external_surface_slot {
         let guard = slot.lock();
         if guard.width > 0 && guard.height > 0 {
+            let (_, _, cw, ch) = guard.effective_content_rect();
             return crate::overlay_resize::contain_fit_content_rect(
                 px,
                 py,
                 pw,
                 ph,
-                guard.width,
-                guard.height,
+                cw,
+                ch,
             );
         }
     }
@@ -1645,39 +1646,28 @@ fn nest_pointer_coords(
     // Map host pane pixels → client buffer using the same contain-fit as composite.
     if let Some(ref slot) = pane.external_surface_slot {
         let guard = slot.lock();
-        let bw = guard.width.max(1) as f64;
-        let bh = guard.height.max(1) as f64;
+        let (cx, cy, cw, ch) = guard.effective_content_rect();
+        let bw = cw.max(1) as f64;
+        let bh = ch.max(1) as f64;
         if pw > 1.0 && ph > 1.0 {
             let pane_ar = pw as f64 / ph as f64;
             let buf_ar = bw / bh;
-            if (pane_ar - buf_ar).abs() < 0.02 {
-                return clamp_nested_pointer_coords(
-                    lx * bw / pw as f64,
-                    ly * bh / ph as f64,
-                    bw,
-                    bh,
-                );
-            }
-            if buf_ar > pane_ar {
+            let (sx, sy) = if (pane_ar - buf_ar).abs() < 0.02 {
+                (lx * bw / pw as f64, ly * bh / ph as f64)
+            } else if buf_ar > pane_ar {
                 let content_h = pw as f64 / buf_ar;
                 let y0 = (ph as f64 - content_h) * 0.5;
-                return clamp_nested_pointer_coords(
-                    lx * bw / pw as f64,
-                    (ly - y0) * bh / content_h,
-                    bw,
-                    bh,
-                );
-            }
-            let content_w = ph as f64 * buf_ar;
-            let x0 = (pw as f64 - content_w) * 0.5;
-            return clamp_nested_pointer_coords(
-                (lx - x0) * bw / content_w,
-                ly * bh / ph as f64,
-                bw,
-                bh,
-            );
+                (lx * bw / pw as f64, (ly - y0) * bh / content_h)
+            } else {
+                let content_w = ph as f64 * buf_ar;
+                let x0 = (pw as f64 - content_w) * 0.5;
+                ((lx - x0) * bw / content_w, ly * bh / ph as f64)
+            };
+            let (clamped_x, clamped_y) = clamp_nested_pointer_coords(sx, sy, bw, bh);
+            return (cx as f64 + clamped_x, cy as f64 + clamped_y);
         }
-        return clamp_nested_pointer_coords(lx, ly, bw, bh);
+        let (clamped_x, clamped_y) = clamp_nested_pointer_coords(lx, ly, bw, bh);
+        return (cx as f64 + clamped_x, cy as f64 + clamped_y);
     }
     clamp_nested_pointer_coords(lx, ly, pw as f64, ph as f64)
 }
