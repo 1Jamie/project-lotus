@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -146,19 +146,37 @@ impl TrackedMouse {
 }
 
 static DISABLED: OnceLock<bool> = OnceLock::new();
+static RUNTIME_ENABLED: AtomicU8 = AtomicU8::new(0); // 0 = env/default, 1 = disabled, 2 = enabled
 static STARTED: OnceLock<()> = OnceLock::new();
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HAS_OPEN_MOUSE: AtomicBool = AtomicBool::new(false);
 static TARGET: Mutex<Option<WaylandInputHandle>> = Mutex::new(None);
 static WAKE_EVENTFD: OnceLock<RawFd> = OnceLock::new();
 
-fn disabled() -> bool {
+fn env_disabled() -> bool {
     *DISABLED.get_or_init(|| {
         matches!(
             std::env::var("ATRIUM_EVDEV_MOUSE").as_deref(),
             Ok("0") | Ok("false")
         )
     })
+}
+
+fn disabled() -> bool {
+    match RUNTIME_ENABLED.load(Ordering::Acquire) {
+        1 => true,
+        2 => false,
+        _ => env_disabled(),
+    }
+}
+
+pub fn set_user_enabled(on: bool) {
+    let next = if on { 2 } else { 1 };
+    let prev = RUNTIME_ENABLED.swap(next, Ordering::AcqRel);
+    sync_acc_flag();
+    if prev != next {
+        wake_thread();
+    }
 }
 
 fn wake_fd() -> RawFd {

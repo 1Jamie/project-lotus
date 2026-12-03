@@ -11,16 +11,41 @@ use super::WaylandCommand;
 const Q16_SCALE: f64 = 65536.0;
 const WL_FIXED_SCALE: f64 = 256.0;
 
+static SENS_BITS: AtomicU64 = AtomicU64::new(0);
+static SENS_INIT: OnceLock<()> = OnceLock::new();
+
 /// User sensitivity multiplier (`ATRIUM_MOUSE_SENSITIVITY`), strictly 1.0 by default.
 pub fn mouse_sensitivity() -> f64 {
-    static SENS: OnceLock<f64> = OnceLock::new();
-    *SENS.get_or_init(|| {
-        std::env::var("ATRIUM_MOUSE_SENSITIVITY")
+    SENS_INIT.get_or_init(|| {
+        let initial = std::env::var("ATRIUM_MOUSE_SENSITIVITY")
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0)
-    })
+            .unwrap_or(1.0);
+        let _ = SENS_BITS.compare_exchange(
+            0,
+            initial.to_bits(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    });
+    let bits = SENS_BITS.load(Ordering::Acquire);
+    let val = f64::from_bits(bits);
+    if val.is_finite() && val > 0.0 {
+        val
+    } else {
+        1.0
+    }
+}
+
+pub fn set_mouse_sensitivity(sens: f64) {
+    let clamped = if sens.is_finite() && sens > 0.0 {
+        sens.clamp(0.1, 5.0)
+    } else {
+        1.0
+    };
+    let _ = mouse_sensitivity();
+    SENS_BITS.store(clamped.to_bits(), Ordering::Release);
 }
 
 /// Optional A/B mode (`ATRIUM_INPUT_LATCH_ONLY=1`): hold relative deltas until FrameDone.
@@ -252,6 +277,52 @@ impl WaylandInputHandle {
             button,
             pressed,
         });
+    }
+
+    pub fn send_touch_down_to_pane(
+        &self,
+        pane_id: &str,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    ) {
+        self.send(WaylandCommand::TouchDownForPane {
+            pane_id: pane_id.to_string(),
+            slot,
+            x,
+            y,
+            time_ms,
+        });
+    }
+
+    pub fn send_touch_motion_to_pane(
+        &self,
+        pane_id: &str,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    ) {
+        self.send(WaylandCommand::TouchMotionForPane {
+            pane_id: pane_id.to_string(),
+            slot,
+            x,
+            y,
+            time_ms,
+        });
+    }
+
+    pub fn send_touch_up(&self, slot: u32, time_ms: u32) {
+        self.send(WaylandCommand::TouchUp { slot, time_ms });
+    }
+
+    pub fn send_touch_frame(&self) {
+        self.send(WaylandCommand::TouchFrame);
+    }
+
+    pub fn send_touch_cancel(&self) {
+        self.send(WaylandCommand::TouchCancel);
     }
 
     pub fn send_pointer_axis_to_pane(

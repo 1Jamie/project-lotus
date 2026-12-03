@@ -19,6 +19,9 @@ use smithay::delegate_seat;
 use smithay::delegate_shm;
 use smithay::delegate_viewporter;
 use smithay::delegate_xdg_shell;
+use smithay::delegate_xdg_decoration;
+use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
 use smithay::delegate_xwayland_shell;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::utils::{IsAlive, Logical, Point, Serial, Transform};
@@ -219,6 +222,7 @@ pub struct LotusWaylandState {
     pub display_handle: DisplayHandle,
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    pub xdg_decoration_state: XdgDecorationState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: DmabufGlobal,
     pub shm_state: ShmState,
@@ -337,6 +341,7 @@ impl LotusWaylandState {
         let refresh_rate_millihertz = refresh_rate_millihertz.max(1);
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
         let mut dmabuf_state = DmabufState::new();
 
         // Advertise supported DMA-BUF formats with GPU render node default feedback
@@ -389,6 +394,7 @@ impl LotusWaylandState {
 
         let _ = seat.add_keyboard(Default::default(), 200, 25);
         let _ = seat.add_pointer();
+        let _ = seat.add_touch();
 
         // wp_cursor_shape_manager_v1 — Chromium/Discord prefer named shapes over bitmaps.
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&display_handle);
@@ -440,6 +446,7 @@ impl LotusWaylandState {
             display_handle,
             compositor_state,
             xdg_shell_state,
+            xdg_decoration_state,
             dmabuf_state,
             dmabuf_global,
             shm_state,
@@ -1646,6 +1653,95 @@ impl LotusWaylandState {
         }
     }
 
+    pub fn dispatch_touch_down_to_pane(
+        &mut self,
+        pane_id: &str,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    ) {
+        let target = self.pointer_target_for_pane(pane_id, x, y);
+        let hits_popup = target.as_ref().is_some_and(|t| t.2);
+        if !hits_popup && self.has_active_grabbed_popup(pane_id) {
+            self.dismiss_popups_for_pane(pane_id, true);
+            return;
+        }
+        if let Some(surface) = self.toplevel_surface_for_pane(pane_id) {
+            if self.focused_surface.as_ref() != Some(&surface) {
+                self.set_focus_surface(Some(surface));
+            }
+        }
+        if let Some((surface, surface_origin, _)) = target {
+            if let Some(touch) = self.seat.get_touch() {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                let time = if time_ms > 0 { time_ms } else { self.now_ms() };
+                touch.down(
+                    self,
+                    Some((surface, surface_origin)),
+                    &smithay::input::touch::DownEvent {
+                        slot: smithay::backend::input::TouchSlot::from(Some(slot)),
+                        location: Point::from((x, y)),
+                        serial,
+                        time,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn dispatch_touch_motion_to_pane(
+        &mut self,
+        pane_id: &str,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    ) {
+        let focus = self
+            .pointer_target_for_pane(pane_id, x, y)
+            .map(|(s, o, _)| (s, o));
+        if let Some(touch) = self.seat.get_touch() {
+            let time = if time_ms > 0 { time_ms } else { self.now_ms() };
+            touch.motion(
+                self,
+                focus,
+                &smithay::input::touch::MotionEvent {
+                    slot: smithay::backend::input::TouchSlot::from(Some(slot)),
+                    location: Point::from((x, y)),
+                    time,
+                },
+            );
+        }
+    }
+
+    pub fn dispatch_touch_up(&mut self, slot: u32, time_ms: u32) {
+        if let Some(touch) = self.seat.get_touch() {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            let time = if time_ms > 0 { time_ms } else { self.now_ms() };
+            touch.up(
+                self,
+                &smithay::input::touch::UpEvent {
+                    slot: smithay::backend::input::TouchSlot::from(Some(slot)),
+                    serial,
+                    time,
+                },
+            );
+        }
+    }
+
+    pub fn dispatch_touch_frame(&mut self) {
+        if let Some(touch) = self.seat.get_touch() {
+            touch.frame(self);
+        }
+    }
+
+    pub fn dispatch_touch_cancel(&mut self) {
+        if let Some(touch) = self.seat.get_touch() {
+            touch.cancel(self);
+        }
+    }
+
     pub fn dispatch_keyboard_to_pane(&mut self, pane_id: &str, keycode: u32, pressed: bool) {
         let Some(surface) = self.toplevel_surface_for_pane(pane_id) else {
             return;
@@ -2618,6 +2714,30 @@ impl XdgShellHandler for LotusWaylandState {
     }
 }
 delegate_xdg_shell!(LotusWaylandState);
+
+impl XdgDecorationHandler for LotusWaylandState {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: zxdg_toplevel_decoration_v1::Mode) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+}
+delegate_xdg_decoration!(LotusWaylandState);
 
 // 4. DMA-BUF protocol handler
 impl BufferHandler for LotusWaylandState {

@@ -315,6 +315,16 @@ pub enum EngineCommand {
         pressed: bool,
     },
     #[cfg(target_os = "linux")]
+    EvdevTouchFrame {
+        window_id: String,
+        events: Vec<crate::evdev_touch::EvdevTouchPoint>,
+        time_ms: u32,
+    },
+    #[cfg(target_os = "linux")]
+    EvdevTouchCancel {
+        window_id: String,
+    },
+    #[cfg(target_os = "linux")]
     SetOskActive(String, bool),
     #[cfg(target_os = "linux")]
     SetPadKeyForwardPane(String, Option<String>),
@@ -326,6 +336,16 @@ pub enum EngineCommand {
     ApplyHostUpscale {
         window_id: String,
         config_json: String,
+    },
+    #[cfg(target_os = "linux")]
+    SetAtriumInputConfig {
+        window_id: String,
+        config_json: String,
+    },
+    #[cfg(target_os = "linux")]
+    SetPacingPolicy {
+        window_id: String,
+        policy: String,
     },
     /// Enable/disable the low-res 32x18 primary game-surface activity probe.
     #[cfg(target_os = "linux")]
@@ -593,10 +613,12 @@ impl LotusApp {
                 }
                 if let Some(proxy) = EVENT_LOOP_PROXY.get() {
                     crate::evdev_pad::ensure_started(window_id.to_string(), proxy.clone());
+                    crate::evdev_touch::ensure_started(window_id.to_string(), proxy.clone());
                 }
                 // overlay = !game_mode. Closing must force EVIOCGRAB release so
                 // pad→game resumes; opening grabs for shell Nav.
                 crate::evdev_pad::set_overlay_mode(!next);
+                nest_sync_evdev_touch_capture(instance);
                 if next {
                     crate::evdev_pad::set_key_forward_pane(None);
                 }
@@ -813,6 +835,7 @@ fn nest_teardown_window(instance: &mut WindowInstance) {
     instance.game_activity_probe.destroy(&instance.gl);
     crate::evdev_mouse::set_capture_active(false);
     crate::evdev_mouse::set_target(None);
+    crate::evdev_touch::set_active(false);
     // Children first while the nested display is still alive.
     for pane in instance.panes.values_mut() {
         if let Some(pid) = pane.external_child_pid.take() {
@@ -1363,6 +1386,7 @@ fn nest_apply_game_mode(
         }
     }
     nest_sync_evdev_mouse_capture(instance);
+    nest_sync_evdev_touch_capture(instance);
 }
 
 /// Overlay view with nothing seated yet: the visible non-game client gets the
@@ -1486,6 +1510,12 @@ fn nest_want_host_pointer_grab(instance: &WindowInstance) -> bool {
 fn nest_sync_evdev_mouse_capture(instance: &WindowInstance) {
     let active = instance.game_mode && instance.host_pointer_grabbed && instance.os_focused;
     crate::evdev_mouse::set_capture_active(active);
+}
+
+#[cfg(target_os = "linux")]
+fn nest_sync_evdev_touch_capture(instance: &WindowInstance) {
+    let active = nest_in_overlay_input_mode(instance) && instance.os_focused;
+    crate::evdev_touch::set_active(active);
 }
 
 #[cfg(target_os = "linux")]
@@ -1848,6 +1878,402 @@ fn nest_release_all_external_buttons(instance: &mut WindowInstance, scale_factor
     instance.is_mouse_down = false;
     instance.last_mouse_down_pane_id = None;
     instance.active_touches.clear();
+}
+
+#[cfg(target_os = "linux")]
+fn evdev_touch_viewport() -> (f64, f64, f64, f64) {
+    static VIEWPORT: std::sync::OnceLock<(f64, f64, f64, f64)> = std::sync::OnceLock::new();
+    *VIEWPORT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("ATRIUM_TOUCH_VIEWPORT") {
+            let vals: Vec<f64> = raw
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<f64>().ok())
+                .collect();
+            if vals.len() == 4
+                && vals.iter().all(|v| v.is_finite())
+                && vals[2] > 0.0
+                && vals[3] > 0.0
+            {
+                return (vals[0], vals[1], vals[2], vals[3]);
+            }
+            warn!("[evdev-touch] invalid ATRIUM_TOUCH_VIEWPORT={raw:?}");
+        }
+        (0.0, 0.0, 1.0, 1.0)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn evdev_norm_to_window_physical(
+    norm_x: f64,
+    norm_y: f64,
+    inner: WinitPhysicalSize<u32>,
+) -> Point2D<f32, DevicePixel> {
+    let (vx, vy, vw, vh) = evdev_touch_viewport();
+    let lx = ((norm_x - vx) / vw).clamp(0.0, 1.0);
+    let ly = ((norm_y - vy) / vh).clamp(0.0, 1.0);
+    Point2D::new(
+        (lx * inner.width.max(1) as f64) as f32,
+        (ly * inner.height.max(1) as f64) as f32,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn nest_flush_touch_frame(instance: &WindowInstance) {
+    if let Some(ref input) = instance.wayland_input {
+        input.send_touch_frame();
+    } else if let Some(ref ws) = instance.nested_compositor {
+        ws.lock().send_touch_frame();
+    }
+}
+
+fn nest_cancel_active_touches(instance: &mut WindowInstance, uuid: &str) {
+    let active = std::mem::take(&mut instance.active_touches);
+    if active.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    let mut sent_wl_cancel = false;
+    for (touch_id, pane_id) in active {
+        if let Some(pane) = instance.panes.get_mut(&pane_id) {
+            #[cfg(target_os = "linux")]
+            if pane.external_wayland_input.is_some() || pane.external_wayland_server.is_some() {
+                if !sent_wl_cancel {
+                    if let Some(ref input) = pane.external_wayland_input {
+                        input.send_touch_cancel();
+                    } else if let Some(ref ws) = pane.external_wayland_server {
+                        ws.lock().send_touch_cancel();
+                    }
+                    sent_wl_cancel = true;
+                }
+                continue;
+            }
+            if pane.is_remote {
+                if let Some(fd) = pane.remote_input_fd {
+                    let surface_id = format!("{}:{}", uuid, pane.id);
+                    let msg = serde_json::json!({
+                        "type": "Input",
+                        "event": {
+                            "kind": "TouchCancel",
+                            "action": 3,
+                            "surface_id": surface_id,
+                            "touch_id": touch_id,
+                            "x": 0.0,
+                            "y": 0.0,
+                            "modifiers": instance.modifiers.bits(),
+                        }
+                    })
+                    .to_string();
+                    forward_remote_input(fd, &msg);
+                }
+            } else {
+                pane.webview.notify_input_event(InputEvent::Touch(TouchEvent::new(
+                    TouchEventType::Cancel,
+                    TouchId(touch_id as i32),
+                    servo::WebViewPoint::Device(Point2D::new(0.0, 0.0)),
+                    TouchPointerType::Touch,
+                )));
+                pane.needs_repaint = true;
+                pane.needs_repaint_since.get_or_insert_with(std::time::Instant::now);
+            }
+        }
+    }
+    instance.window.request_redraw();
+}
+
+/// Dispatch a single touch event (from native winit or passive evdev).
+/// Returns `true` if a `wl_touch` down/motion/up was queued on an external Wayland pane
+/// (caller should emit `nest_flush_touch_frame` once per `SYN_REPORT` frame).
+fn dispatch_touch_point(
+    instance: &mut WindowInstance,
+    callback: &ThreadsafeFunction<(String, Vec<napi::bindgen_prelude::Buffer>), ErrorStrategy::Fatal>,
+    uuid: &str,
+    touch_id: u64,
+    phase: winit::event::TouchPhase,
+    point: Point2D<f32, DevicePixel>,
+    time_ms: u32,
+    scale_factor: f32,
+) -> bool {
+    instance.last_mouse_pos = point;
+
+    #[cfg(target_os = "linux")]
+    if nest_in_overlay_input_mode(instance) {
+        nest_note_input_device(instance, callback, uuid, "touch");
+    }
+
+    if phase == winit::event::TouchPhase::Started {
+        if instance.active_select.is_some() {
+            let overlay_pane = instance.panes.get("__lotus_select_overlay");
+            let is_inside_overlay = overlay_pane
+                .map(|p| {
+                    if !pane_accepts_pointer_input(p) {
+                        return false;
+                    }
+                    let (px, py, pw, ph) = p.input_physical_rect(scale_factor);
+                    let rect = euclid::Rect::new(
+                        euclid::Point2D::new(px, py),
+                        euclid::Size2D::new(pw, ph),
+                    );
+                    rect.contains(point)
+                })
+                .unwrap_or(false);
+
+            if !is_inside_overlay {
+                let mut active = instance.active_select.take().unwrap();
+                instance.active_pane_id = active.previous_active_pane_id;
+                if active.allow_multiple {
+                    active.prompt.submit();
+                } else {
+                    active.prompt.select(active.initial_selected_options.clone());
+                    active.prompt.submit();
+                }
+                if let Some(overlay) = instance.panes.get_mut("__lotus_select_overlay") {
+                    overlay.pending_visible = false;
+                    overlay.is_dirty = true;
+                    let physical_size = instance.window.inner_size();
+                    instance.recalculate_layout(physical_size, scale_factor);
+                    instance.window.request_redraw();
+                }
+                if let Ok(msg) = rmp_serde::encode::to_vec(&serde_json::json!({
+                    "event": "select-element-close",
+                    "window_id": uuid,
+                })) {
+                    if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+                        let _ = proxy.send_event(EngineCommand::IpcMessage(uuid.to_string(), msg));
+                    }
+                }
+            }
+        }
+    }
+
+    let target_id = if phase == winit::event::TouchPhase::Started {
+        let tid = {
+            #[cfg(target_os = "linux")]
+            {
+                if instance.game_mode {
+                    instance.primary_game_pane.clone()
+                } else {
+                    hit_test_pointer_pane(instance, point, scale_factor, true)
+                        .map(|p| p.id.clone())
+                        .or_else(|| {
+                            hit_test_pointer_pane(instance, point, scale_factor, false)
+                                .map(|p| p.id.clone())
+                        })
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let mut sorted_panes: Vec<_> = instance.panes.values().collect();
+                sorted_panes.sort_by_key(|p| -p.z_index);
+                sorted_panes.into_iter().find_map(|pane| {
+                    if !pane_accepts_pointer_input(pane) {
+                        return None;
+                    }
+                    let (px, py, pw, ph) = pane.input_physical_rect(scale_factor);
+                    let rect = euclid::Rect::new(
+                        euclid::Point2D::new(px, py),
+                        euclid::Size2D::new(pw, ph),
+                    );
+                    if rect.contains(point) {
+                        Some(pane.id.clone())
+                    } else {
+                        None
+                    }
+                })
+            }
+        };
+        if let Some(ref pid) = tid {
+            instance.active_touches.insert(touch_id, pid.clone());
+            #[cfg(target_os = "linux")]
+            if !instance.game_mode {
+                nest_set_keyboard_focus(instance, pid);
+            }
+        }
+        tid
+    } else {
+        instance.active_touches.get(&touch_id).cloned()
+    };
+
+    if phase == winit::event::TouchPhase::Ended || phase == winit::event::TouchPhase::Cancelled {
+        instance.active_touches.remove(&touch_id);
+    }
+
+    let Some(pane_id) = target_id else {
+        return false;
+    };
+
+    #[cfg(target_os = "linux")]
+    let touch_layout = instance.panes.get(&pane_id).map(|p| {
+        let ext = if p.external_wayland_input.is_some() || p.external_wayland_server.is_some() {
+            let (mx, my) = nest_pointer_coords(instance, p, point, scale_factor);
+            Some((
+                p.external_wayland_input.clone(),
+                p.external_wayland_server.clone(),
+                mx,
+                my,
+            ))
+        } else {
+            None
+        };
+        (nest_pane_hit_rect(instance, p, scale_factor), ext)
+    });
+
+    #[cfg(target_os = "linux")]
+    if let Some((ext_input, ext_ws, mx, my)) =
+        touch_layout.as_ref().and_then(|(_, ext)| ext.clone())
+    {
+        if nest_in_overlay_input_mode(instance) {
+            let slot = touch_id as u32;
+            let needs_frame = match phase {
+                winit::event::TouchPhase::Started => {
+                    if let Some(ref input) = ext_input {
+                        input.send_touch_down_to_pane(&pane_id, slot, mx, my, time_ms);
+                    } else if let Some(ref ws) = ext_ws {
+                        ws.lock()
+                            .send_touch_down_to_pane(&pane_id, slot, mx, my, time_ms);
+                    }
+                    true
+                }
+                winit::event::TouchPhase::Moved => {
+                    if let Some(ref input) = ext_input {
+                        input.send_touch_motion_to_pane(&pane_id, slot, mx, my, time_ms);
+                    } else if let Some(ref ws) = ext_ws {
+                        ws.lock()
+                            .send_touch_motion_to_pane(&pane_id, slot, mx, my, time_ms);
+                    }
+                    true
+                }
+                winit::event::TouchPhase::Ended => {
+                    if let Some(ref input) = ext_input {
+                        input.send_touch_up(slot, time_ms);
+                    } else if let Some(ref ws) = ext_ws {
+                        ws.lock().send_touch_up(slot, time_ms);
+                    }
+                    true
+                }
+                winit::event::TouchPhase::Cancelled => {
+                    if let Some(ref input) = ext_input {
+                        input.send_touch_cancel();
+                    } else if let Some(ref ws) = ext_ws {
+                        ws.lock().send_touch_cancel();
+                    }
+                    false
+                }
+            };
+            instance.window.request_redraw();
+            return needs_frame;
+        }
+
+        // Game mode fallback (desktop winit touch): preserve pointer-click emulation.
+        let is_down = phase == winit::event::TouchPhase::Started;
+        let is_up = phase == winit::event::TouchPhase::Ended
+            || phase == winit::event::TouchPhase::Cancelled;
+        if let Some(ref input) = ext_input {
+            input.send_pointer_motion_to_pane(&pane_id, mx, my);
+        } else if let Some(ref ws) = ext_ws {
+            ws.lock().send_pointer_motion_to_pane(&pane_id, mx, my);
+        }
+        instance.last_overlay_pointer = Some((pane_id.clone(), mx, my));
+        const BTN_LEFT: u32 = 0x110;
+        if is_down {
+            if !instance
+                .pressed_external_buttons
+                .iter()
+                .any(|(id, b)| id == &pane_id && *b == BTN_LEFT)
+            {
+                instance
+                    .pressed_external_buttons
+                    .push((pane_id.clone(), BTN_LEFT));
+                if let Some(ref input) = ext_input {
+                    input.send_pointer_button_to_pane(&pane_id, mx, my, BTN_LEFT, true);
+                } else if let Some(ref ws) = ext_ws {
+                    ws.lock()
+                        .send_pointer_button_to_pane(&pane_id, mx, my, BTN_LEFT, true);
+                }
+            }
+        } else if is_up && !instance.active_touches.values().any(|id| id == &pane_id) {
+            instance
+                .pressed_external_buttons
+                .retain(|(id, b)| !(id == &pane_id && *b == BTN_LEFT));
+            if let Some(ref input) = ext_input {
+                input.send_pointer_button_to_pane(&pane_id, mx, my, BTN_LEFT, false);
+            } else if let Some(ref ws) = ext_ws {
+                ws.lock()
+                    .send_pointer_button_to_pane(&pane_id, mx, my, BTN_LEFT, false);
+            }
+        }
+        instance.window.request_redraw();
+        return false;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = time_ms;
+
+    if let Some(pane) = instance.panes.get_mut(&pane_id) {
+        #[cfg(target_os = "linux")]
+        let (px, py, pw, ph) = touch_layout
+            .as_ref()
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| pane.input_physical_rect(scale_factor));
+        #[cfg(not(target_os = "linux"))]
+        let (px, py, pw, ph) = pane.input_physical_rect(scale_factor);
+
+        let mut translated_point: Point2D<f32, DevicePixel> =
+            Point2D::new(point.x - px, point.y - py);
+
+        if pane.is_remote {
+            if let Some(ref consumer) = pane.remote_consumer {
+                if consumer.tex_width > 0 && consumer.tex_height > 0 && pw > 0.0 && ph > 0.0 {
+                    translated_point.x *= consumer.tex_width as f32 / pw;
+                    translated_point.y *= consumer.tex_height as f32 / ph;
+                }
+            }
+            if let Some(fd) = pane.remote_input_fd {
+                let surface_id = format!("{}:{}", uuid, pane.id);
+                let (kind, action) = match phase {
+                    winit::event::TouchPhase::Started => ("TouchDown", 0),
+                    winit::event::TouchPhase::Moved => ("TouchMove", 1),
+                    winit::event::TouchPhase::Ended => ("TouchUp", 2),
+                    winit::event::TouchPhase::Cancelled => ("TouchCancel", 3),
+                };
+                let msg = serde_json::json!({
+                    "type": "Input",
+                    "event": {
+                        "kind": kind,
+                        "action": action,
+                        "surface_id": surface_id,
+                        "touch_id": touch_id,
+                        "x": translated_point.x,
+                        "y": translated_point.y,
+                        "modifiers": instance.modifiers.bits(),
+                    }
+                })
+                .to_string();
+                forward_remote_input(fd, &msg);
+            }
+        } else {
+            let event_type = match phase {
+                winit::event::TouchPhase::Started => TouchEventType::Down,
+                winit::event::TouchPhase::Moved => TouchEventType::Move,
+                winit::event::TouchPhase::Ended => TouchEventType::Up,
+                winit::event::TouchPhase::Cancelled => TouchEventType::Cancel,
+            };
+            pane.webview.notify_input_event(InputEvent::Touch(TouchEvent::new(
+                event_type,
+                TouchId(touch_id as i32),
+                servo::WebViewPoint::Device(translated_point),
+                TouchPointerType::Touch,
+            )));
+            pane.needs_repaint = true;
+            pane.needs_repaint_since
+                .get_or_insert_with(std::time::Instant::now);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pw, ph);
+        }
+        instance.window.request_redraw();
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -4864,6 +5290,13 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     instance.nested_compositor = Some(arc.clone());
                                     instance.wayland_input = Some(h.clone());
                                     crate::evdev_mouse::ensure_started(h.clone());
+                                    if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+                                        crate::evdev_touch::ensure_started(
+                                            window_id.clone(),
+                                            proxy.clone(),
+                                        );
+                                    }
+                                    nest_sync_evdev_touch_capture(instance);
                                     // Backup display clock if WaitUntil is dropped (esp. X11/gamescope).
                                     start_gamescope_present_cadence(
                                         window_id.clone(),
@@ -5284,10 +5717,12 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         info!("[lotus-nest] game mode set: {}", mode);
                         if let Some(proxy) = EVENT_LOOP_PROXY.get() {
                             crate::evdev_pad::ensure_started(window_id.clone(), proxy.clone());
+                            crate::evdev_touch::ensure_started(window_id.clone(), proxy.clone());
                         }
                         // overlay = !game_mode — always re-assert so a JS mode
                         // desync cannot leave EVIOCGRAB stuck after "return to game".
                         crate::evdev_pad::set_overlay_mode(!mode);
+                        nest_sync_evdev_touch_capture(instance);
                         if !mode {
                             // Overlay: retry EVIOCGRAB so Proton/SDL cannot keep
                             // reading pads if the first grab raced Steam Input.
@@ -5335,6 +5770,106 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
             #[cfg(target_os = "linux")]
             EngineCommand::SetOskActive(_window_id, active) => {
                 crate::evdev_pad::set_osk_active(active);
+                crate::evdev_touch::set_osk_active(active);
+            },
+            #[cfg(target_os = "linux")]
+            EngineCommand::EvdevTouchFrame {
+                window_id,
+                events,
+                time_ms,
+            } => {
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    if !nest_in_overlay_input_mode(instance) {
+                        return;
+                    }
+                    if !instance.os_focused && is_gamescope_session() {
+                        instance.os_focused = true;
+                        nest_sync_evdev_touch_capture(instance);
+                    }
+                    let inner_size = instance.window.inner_size();
+                    let scale_factor = instance.window.scale_factor() as f32;
+                    let mut needs_wl_frame = false;
+                    for pt in events {
+                        let phase = match pt.phase {
+                            crate::evdev_touch::EvdevTouchPhase::Down => {
+                                winit::event::TouchPhase::Started
+                            }
+                            crate::evdev_touch::EvdevTouchPhase::Move => {
+                                winit::event::TouchPhase::Moved
+                            }
+                            crate::evdev_touch::EvdevTouchPhase::Up => {
+                                winit::event::TouchPhase::Ended
+                            }
+                        };
+                        let point =
+                            evdev_norm_to_window_physical(pt.norm_x, pt.norm_y, inner_size);
+                        if dispatch_touch_point(
+                            instance,
+                            &self.callback,
+                            &window_id,
+                            pt.id,
+                            phase,
+                            point,
+                            time_ms,
+                            scale_factor,
+                        ) {
+                            needs_wl_frame = true;
+                        }
+                    }
+                    if needs_wl_frame {
+                        nest_flush_touch_frame(instance);
+                    }
+                }
+            },
+            #[cfg(target_os = "linux")]
+            EngineCommand::EvdevTouchCancel { window_id } => {
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    nest_cancel_active_touches(instance, &window_id);
+                }
+            },
+            #[cfg(target_os = "linux")]
+            EngineCommand::SetAtriumInputConfig {
+                window_id,
+                config_json,
+            } => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&config_json) {
+                    if let Some(on) = v.get("touchNative").and_then(|x| x.as_bool()) {
+                        crate::evdev_touch::set_user_enabled(on);
+                        if on {
+                            if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+                                crate::evdev_touch::ensure_started(window_id.clone(), proxy.clone());
+                            }
+                        }
+                        if let Some(instance) = self.windows.get(&window_id) {
+                            nest_sync_evdev_touch_capture(instance);
+                        }
+                    }
+                    if let Some(ms) = v.get("touchDebounceMs").and_then(|x| x.as_u64()) {
+                        crate::evdev_touch::set_debounce_ms(ms);
+                    }
+                    if let Some(rot_val) = v.get("touchRotation") {
+                        let rot = match rot_val.as_str() {
+                            Some("auto") | None => rot_val.as_u64().map(|n| n as u32),
+                            Some(s) => s.trim().parse::<u32>().ok(),
+                        };
+                        crate::evdev_touch::set_rotation_override(rot);
+                    }
+                    if let Some(on) = v.get("evdevMouse").and_then(|x| x.as_bool()) {
+                        crate::evdev_mouse::set_user_enabled(on);
+                    }
+                    if let Some(sens) = v.get("mouseSensitivity").and_then(|x| x.as_f64()) {
+                        crate::wayland::input_pipe::set_mouse_sensitivity(sens);
+                    }
+                } else {
+                    warn!("[lotus-nest] SetAtriumInputConfig invalid JSON");
+                }
+            },
+            #[cfg(target_os = "linux")]
+            EngineCommand::SetPacingPolicy { window_id, policy } => {
+                crate::pacing::set_runtime_pacing_override(&policy);
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    apply_pacing_policy(instance);
+                }
             },
             #[cfg(target_os = "linux")]
             EngineCommand::SetPadKeyForwardPane(_window_id, pane_id) => {
@@ -7250,6 +7785,22 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                 }
             },
                     WindowEvent::CursorMoved { position, .. } => {
+                        #[cfg(target_os = "linux")]
+                        if nest_in_overlay_input_mode(instance) {
+                            if !instance.os_focused && is_gamescope_session() {
+                                instance.os_focused = true;
+                                nest_sync_evdev_touch_capture(instance);
+                            }
+                            if instance.active_gutter_drag.is_none()
+                                && !instance.is_mouse_down
+                                && crate::evdev_touch::is_pointer_suppressed(
+                                    crate::pacing::clock_monotonic_ns(),
+                                )
+                            {
+                                return;
+                            }
+                        }
+
                         let point = Point2D::new(position.x as f32, position.y as f32);
                         instance.last_mouse_pos = point;
                         let scale_factor = instance.window.scale_factor() as f32;
@@ -7651,6 +8202,19 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     },
                     WindowEvent::MouseInput { state, button, .. } => {
                         let is_pressed = state == winit::event::ElementState::Pressed;
+                        #[cfg(target_os = "linux")]
+                        if nest_in_overlay_input_mode(instance) {
+                            if !instance.os_focused && is_gamescope_session() {
+                                instance.os_focused = true;
+                                nest_sync_evdev_touch_capture(instance);
+                            }
+                            if crate::evdev_touch::is_pointer_suppressed(
+                                crate::pacing::clock_monotonic_ns(),
+                            ) && (is_pressed || !instance.is_mouse_down)
+                            {
+                                return;
+                            }
+                        }
                         instance.is_mouse_down = is_pressed;
                         let scale_factor = instance.window.scale_factor() as f32;
 
@@ -8089,6 +8653,14 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         }
                     },
                     WindowEvent::MouseWheel { delta, .. } => {
+                        #[cfg(target_os = "linux")]
+                        if nest_in_overlay_input_mode(instance)
+                            && crate::evdev_touch::is_pointer_suppressed(
+                                crate::pacing::clock_monotonic_ns(),
+                            )
+                        {
+                            return;
+                        }
                         let scale_factor = instance.window.scale_factor() as f32;
                         // Servo path: ~100 CSS px per wheel notch as device pixels.
                         // Nest path must NOT reuse these — Wayland wheel clients treat
@@ -8384,269 +8956,26 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     WindowEvent::Touch(touch) => {
                         let scale_factor = instance.window.scale_factor() as f32;
                         let point = Point2D::new(touch.location.x as f32, touch.location.y as f32);
-                        instance.last_mouse_pos = point;
-
                         #[cfg(target_os = "linux")]
-                        if nest_in_overlay_input_mode(instance) {
-                            nest_note_input_device(
-                                instance,
-                                &self.callback,
-                                &uuid,
-                                "touch",
-                            );
+                        let time_ms = (crate::pacing::clock_monotonic_ns() / 1_000_000) as u32;
+                        #[cfg(not(target_os = "linux"))]
+                        let time_ms = 0u32;
+                        let needs_wl_frame = dispatch_touch_point(
+                            instance,
+                            &self.callback,
+                            &uuid,
+                            touch.id,
+                            touch.phase,
+                            point,
+                            time_ms,
+                            scale_factor,
+                        );
+                        #[cfg(target_os = "linux")]
+                        if needs_wl_frame {
+                            nest_flush_touch_frame(instance);
                         }
-
-                        if touch.phase == winit::event::TouchPhase::Started {
-                            if let Some(_) = &instance.active_select {
-                                let overlay_pane = instance.panes.get("__lotus_select_overlay");
-                                let is_inside_overlay = overlay_pane.map(|p| {
-                                    if !pane_accepts_pointer_input(p) { return false; }
-                                    let (px, py, pw, ph) = p.input_physical_rect(scale_factor);
-                                    let rect = euclid::Rect::new(euclid::Point2D::new(px, py), euclid::Size2D::new(pw, ph));
-                                    rect.contains(point)
-                                }).unwrap_or(false);
-
-                                if !is_inside_overlay {
-                                    let mut active = instance.active_select.take().unwrap();
-                                    instance.active_pane_id = active.previous_active_pane_id;
-                                    if active.allow_multiple {
-                                        active.prompt.submit();
-                                    } else {
-                                        active.prompt.select(active.initial_selected_options.clone());
-                                        active.prompt.submit();
-                                    }
-                                    if let Some(overlay) = instance.panes.get_mut("__lotus_select_overlay") {
-                                        overlay.pending_visible = false;
-                                        overlay.is_dirty = true;
-                                        let physical_size = instance.window.inner_size();
-                                        instance.recalculate_layout(physical_size, scale_factor);
-                                        instance.window.request_redraw();
-                                    }
-                                    if let Ok(msg) = rmp_serde::encode::to_vec(&serde_json::json!({
-                                        "event": "select-element-close",
-                                        "window_id": uuid,
-                                    })) {
-                                        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
-                                            let _ = proxy.send_event(EngineCommand::IpcMessage(uuid.clone(), msg));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let target_id = if touch.phase == winit::event::TouchPhase::Started {
-                            let tid = {
-                                #[cfg(target_os = "linux")]
-                                {
-                                    if instance.game_mode {
-                                        instance.primary_game_pane.clone()
-                                    } else {
-                                        hit_test_pointer_pane(
-                                            instance,
-                                            point,
-                                            scale_factor,
-                                            true,
-                                        )
-                                        .map(|p| p.id.clone())
-                                        .or_else(|| {
-                                            hit_test_pointer_pane(
-                                                instance,
-                                                point,
-                                                scale_factor,
-                                                false,
-                                            )
-                                            .map(|p| p.id.clone())
-                                        })
-                                    }
-                                }
-                                #[cfg(not(target_os = "linux"))]
-                                {
-                                    let mut sorted_panes: Vec<_> = instance.panes.values().collect();
-                                    sorted_panes.sort_by_key(|p| -p.z_index);
-                                    sorted_panes.into_iter().find_map(|pane| {
-                                        if !pane_accepts_pointer_input(pane) {
-                                            return None;
-                                        }
-                                        let (px, py, pw, ph) = pane.input_physical_rect(scale_factor);
-                                        let rect = euclid::Rect::new(
-                                            euclid::Point2D::new(px, py),
-                                            euclid::Size2D::new(pw, ph),
-                                        );
-                                        if rect.contains(point) {
-                                            Some(pane.id.clone())
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                }
-                            };
-                            if let Some(ref pid) = tid {
-                                instance.active_touches.insert(touch.id, pid.clone());
-                                #[cfg(target_os = "linux")]
-                                if !instance.game_mode {
-                                    nest_set_keyboard_focus(instance, pid);
-                                }
-                            }
-                            tid
-                        } else {
-                            instance.active_touches.get(&touch.id).cloned()
-                        };
-
-                        if touch.phase == winit::event::TouchPhase::Ended
-                            || touch.phase == winit::event::TouchPhase::Cancelled
-                        {
-                            instance.active_touches.remove(&touch.id);
-                        }
-
-                        if let Some(pane_id) = target_id {
-                            #[cfg(target_os = "linux")]
-                            let touch_layout = instance.panes.get(&pane_id).map(|p| {
-                                let ext = if p.external_wayland_input.is_some()
-                                    || p.external_wayland_server.is_some()
-                                {
-                                    let (mx, my) =
-                                        nest_pointer_coords(instance, p, point, scale_factor);
-                                    Some((
-                                        p.external_wayland_input.clone(),
-                                        p.external_wayland_server.clone(),
-                                        mx,
-                                        my,
-                                    ))
-                                } else {
-                                    None
-                                };
-                                (nest_pane_hit_rect(instance, p, scale_factor), ext)
-                            });
-
-                            #[cfg(target_os = "linux")]
-                            if let Some((ext_input, ext_ws, mx, my)) =
-                                touch_layout.as_ref().and_then(|(_, ext)| ext.clone())
-                            {
-                                let is_down = touch.phase == winit::event::TouchPhase::Started;
-                                let is_up = touch.phase == winit::event::TouchPhase::Ended
-                                    || touch.phase == winit::event::TouchPhase::Cancelled;
-                                if let Some(ref input) = ext_input {
-                                    input.send_pointer_motion_to_pane(&pane_id, mx, my);
-                                } else if let Some(ref ws) = ext_ws {
-                                    ws.lock().send_pointer_motion_to_pane(&pane_id, mx, my);
-                                }
-                                instance.last_overlay_pointer = Some((pane_id.clone(), mx, my));
-                                const BTN_LEFT: u32 = 0x110;
-                                if is_down {
-                                    if !instance
-                                        .pressed_external_buttons
-                                        .iter()
-                                        .any(|(id, b)| id == &pane_id && *b == BTN_LEFT)
-                                    {
-                                        instance
-                                            .pressed_external_buttons
-                                            .push((pane_id.clone(), BTN_LEFT));
-                                        if let Some(ref input) = ext_input {
-                                            input.send_pointer_button_to_pane(
-                                                &pane_id, mx, my, BTN_LEFT, true,
-                                            );
-                                        } else if let Some(ref ws) = ext_ws {
-                                            ws.lock().send_pointer_button_to_pane(
-                                                &pane_id, mx, my, BTN_LEFT, true,
-                                            );
-                                        }
-                                    }
-                                } else if is_up
-                                    && !instance.active_touches.values().any(|id| id == &pane_id)
-                                {
-                                    instance
-                                        .pressed_external_buttons
-                                        .retain(|(id, b)| !(id == &pane_id && *b == BTN_LEFT));
-                                    if let Some(ref input) = ext_input {
-                                        input.send_pointer_button_to_pane(
-                                            &pane_id, mx, my, BTN_LEFT, false,
-                                        );
-                                    } else if let Some(ref ws) = ext_ws {
-                                        ws.lock().send_pointer_button_to_pane(
-                                            &pane_id, mx, my, BTN_LEFT, false,
-                                        );
-                                    }
-                                    if nest_in_overlay_input_mode(instance)
-                                        && instance.pressed_external_buttons.is_empty()
-                                        && instance.active_touches.is_empty()
-                                    {
-                                        nest_route_cursor_moved(
-                                            instance,
-                                            event_loop,
-                                            &uuid,
-                                            point,
-                                            scale_factor,
-                                        );
-                                    }
-                                }
-                                instance.window.request_redraw();
-                                return;
-                            }
-
-                            if let Some(pane) = instance.panes.get_mut(&pane_id) {
-                                #[cfg(target_os = "linux")]
-                                let (px, py, pw, ph) = touch_layout
-                                    .as_ref()
-                                    .map(|(r, _)| *r)
-                                    .unwrap_or_else(|| pane.input_physical_rect(scale_factor));
-                                #[cfg(not(target_os = "linux"))]
-                                let (px, py, pw, ph) = pane.input_physical_rect(scale_factor);
-
-                                let mut translated_point: Point2D<f32, DevicePixel> =
-                                    Point2D::new(point.x - px, point.y - py);
-
-                                if pane.is_remote {
-                                    if let Some(ref consumer) = pane.remote_consumer {
-                                        if consumer.tex_width > 0 && consumer.tex_height > 0 && pw > 0.0 && ph > 0.0 {
-                                            translated_point.x *= consumer.tex_width as f32 / pw;
-                                            translated_point.y *= consumer.tex_height as f32 / ph;
-                                        }
-                                    }
-                                    if let Some(fd) = pane.remote_input_fd {
-                                        let surface_id = format!("{}:{}", uuid, pane.id);
-                                        let (kind, action) = match touch.phase {
-                                            winit::event::TouchPhase::Started => ("TouchDown", 0),
-                                            winit::event::TouchPhase::Moved => ("TouchMove", 1),
-                                            winit::event::TouchPhase::Ended => ("TouchUp", 2),
-                                            winit::event::TouchPhase::Cancelled => ("TouchCancel", 3),
-                                        };
-                                        let msg = serde_json::json!({
-                                            "type": "Input",
-                                            "event": {
-                                                "kind": kind,
-                                                "action": action,
-                                                "surface_id": surface_id,
-                                                "touch_id": touch.id,
-                                                "x": translated_point.x,
-                                                "y": translated_point.y,
-                                                "modifiers": instance.modifiers.bits(),
-                                            }
-                                        }).to_string();
-                                        forward_remote_input(fd, &msg);
-                                    }
-                                } else {
-                                    let event_type = match touch.phase {
-                                        winit::event::TouchPhase::Started => TouchEventType::Down,
-                                        winit::event::TouchPhase::Moved => TouchEventType::Move,
-                                        winit::event::TouchPhase::Ended => TouchEventType::Up,
-                                        winit::event::TouchPhase::Cancelled => TouchEventType::Cancel,
-                                    };
-                                    pane.webview.notify_input_event(InputEvent::Touch(TouchEvent::new(
-                                        event_type,
-                                        TouchId(touch.id as i32),
-                                        servo::WebViewPoint::Device(translated_point),
-                                        TouchPointerType::Touch,
-                                    )));
-                                    pane.needs_repaint = true;
-                                    pane.needs_repaint_since.get_or_insert_with(std::time::Instant::now);
-                                }
-                                #[cfg(not(target_os = "linux"))]
-                                {
-                                    let _ = (pw, ph);
-                                }
-                                instance.window.request_redraw();
-                            }
-                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = needs_wl_frame;
                     },
                     WindowEvent::Moved(position) => {
                         let mut msg = Vec::new();
@@ -8681,20 +9010,22 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         if let Some(instance) = self.windows.get_mut(&uuid) {
                             instance.os_focused = focused;
                             #[cfg(target_os = "linux")]
-                            nest_sync_evdev_mouse_capture(instance);
+                            {
+                                nest_sync_evdev_mouse_capture(instance);
+                                nest_sync_evdev_touch_capture(instance);
+                            }
                             sync_minimized_from_os(instance);
                             apply_refresh_policy(instance);
                             if !focused {
                                 // Keep current dragged geometry; drop capture so a missed
                                 // mouse-up cannot leave the seam or nested button stuck.
                                 instance.cancel_gutter_drag_keep();
+                                nest_cancel_active_touches(instance, &uuid);
                                 #[cfg(target_os = "linux")]
                                 nest_release_all_external_buttons(
                                     instance,
                                     instance.window.scale_factor() as f32,
                                 );
-                                #[cfg(not(target_os = "linux"))]
-                                instance.active_touches.clear();
                             }
                             // Kick a redraw so focused remotes resume at full rate immediately.
                             // Gamescope often never delivers Focused(true) to X11 clients.

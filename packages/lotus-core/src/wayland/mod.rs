@@ -81,6 +81,26 @@ pub enum WaylandCommand {
         v120_vertical: Option<i32>,
         wheel: bool,
     },
+    TouchDownForPane {
+        pane_id: String,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    },
+    TouchMotionForPane {
+        pane_id: String,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    },
+    TouchUp {
+        slot: u32,
+        time_ms: u32,
+    },
+    TouchFrame,
+    TouchCancel,
     KeyboardKeyForPane {
         pane_id: String,
         keycode: u32,
@@ -1042,6 +1062,7 @@ impl LotusWaylandServer {
                         };
                         if enabled {
                             // Deactivate overlays so Discord emits session-bus Notify.
+                            state.dispatch_touch_cancel();
                             for id in &overlay_ids {
                                 state.set_pane_activated(id, false);
                             }
@@ -1178,6 +1199,33 @@ impl LotusWaylandServer {
                     } => {
                         drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
                         state.dispatch_pointer_button_to_pane(&pane_id, x, y, button, pressed);
+                    }
+                    WaylandCommand::TouchDownForPane {
+                        pane_id,
+                        slot,
+                        x,
+                        y,
+                        time_ms,
+                    } => {
+                        state.dispatch_touch_down_to_pane(&pane_id, slot, x, y, time_ms);
+                    }
+                    WaylandCommand::TouchMotionForPane {
+                        pane_id,
+                        slot,
+                        x,
+                        y,
+                        time_ms,
+                    } => {
+                        state.dispatch_touch_motion_to_pane(&pane_id, slot, x, y, time_ms);
+                    }
+                    WaylandCommand::TouchUp { slot, time_ms } => {
+                        state.dispatch_touch_up(slot, time_ms);
+                    }
+                    WaylandCommand::TouchFrame => {
+                        state.dispatch_touch_frame();
+                    }
+                    WaylandCommand::TouchCancel => {
+                        state.dispatch_touch_cancel();
                     }
                     WaylandCommand::PointerAxis {
                         horizontal,
@@ -1626,6 +1674,52 @@ impl LotusWaylandServer {
             button,
             pressed,
         });
+    }
+
+    pub fn send_touch_down_to_pane(
+        &self,
+        pane_id: &str,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    ) {
+        self.send_command(WaylandCommand::TouchDownForPane {
+            pane_id: pane_id.to_string(),
+            slot,
+            x,
+            y,
+            time_ms,
+        });
+    }
+
+    pub fn send_touch_motion_to_pane(
+        &self,
+        pane_id: &str,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    ) {
+        self.send_command(WaylandCommand::TouchMotionForPane {
+            pane_id: pane_id.to_string(),
+            slot,
+            x,
+            y,
+            time_ms,
+        });
+    }
+
+    pub fn send_touch_up(&self, slot: u32, time_ms: u32) {
+        self.send_command(WaylandCommand::TouchUp { slot, time_ms });
+    }
+
+    pub fn send_touch_frame(&self) {
+        self.send_command(WaylandCommand::TouchFrame);
+    }
+
+    pub fn send_touch_cancel(&self) {
+        self.send_command(WaylandCommand::TouchCancel);
     }
 
     pub fn send_pointer_axis_to_pane(

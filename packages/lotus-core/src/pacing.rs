@@ -79,7 +79,25 @@ pub enum PresentActivity {
 }
 
 #[cfg(target_os = "linux")]
+static RUNTIME_PACING_OVERRIDE: AtomicU8 = AtomicU8::new(0); // 0 = auto/env, 1 = vrr, 2 = fixed
+
+#[cfg(target_os = "linux")]
+pub fn set_runtime_pacing_override(mode: &str) {
+    let code = match mode.trim().to_ascii_lowercase().as_str() {
+        "vrr" | "mailbox" => 1,
+        "fixed" | "vsync" => 2,
+        _ => 0,
+    };
+    RUNTIME_PACING_OVERRIDE.store(code, Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
 fn pacing_override() -> Option<PacingPolicy> {
+    match RUNTIME_PACING_OVERRIDE.load(Ordering::Acquire) {
+        1 => return Some(PacingPolicy::VrrPassthrough),
+        2 => return Some(PacingPolicy::FixedVsyncLocked),
+        _ => {}
+    }
     let Ok(v) = std::env::var("ATRIUM_PACING") else {
         return None;
     };

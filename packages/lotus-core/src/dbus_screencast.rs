@@ -7,7 +7,7 @@
 //!
 //! Node discovery uses `pw-dump` JSON (no libpipewire link).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -46,6 +46,16 @@ static PICK_SEQ: AtomicU64 = AtomicU64::new(1);
 static WINDOW_ID: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 static PENDING_PICKS: Lazy<Mutex<HashMap<String, oneshot::Sender<PickDecision>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static ACTIVE_SESSIONS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+
+fn emit_screencast_state() {
+    let active = ACTIVE_SESSIONS
+        .lock()
+        .map(|g| !g.is_empty())
+        .unwrap_or(false);
+    let payload = serde_json::json!({ "active": active });
+    let _ = send_host_ipc("atrium-screencast-state", payload);
+}
 
 pub fn set_host_callback(cb: HostIpcCallback) {
     let _ = HOST_CALLBACK.set(cb);
@@ -249,7 +259,7 @@ impl ScreenCastBackend {
         &self,
         #[zbus(object_server)] server: &ObjectServer,
         handle: OwnedObjectPath,
-        _session_handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
         app_id: &str,
         _parent_window: &str,
         _options: HashMap<String, Value<'_>>,
@@ -311,6 +321,10 @@ impl ScreenCastBackend {
             "[lotus-nest] screencast Start: sharing node_id={} name={:?}",
             node.id, node.name
         );
+        if let Ok(mut guard) = ACTIVE_SESSIONS.lock() {
+            guard.insert(session_handle.as_str().to_string());
+        }
+        emit_screencast_state();
 
         let mut stream_props: HashMap<&str, Value<'_>> = HashMap::new();
         stream_props.insert("source_type", Value::from(SOURCE_MONITOR));
@@ -354,6 +368,10 @@ impl PortalSession {
     ) -> fdo::Result<()> {
         let path = emitter.path().to_owned();
         info!("[lotus-nest] screencast Session.Close {}", path.as_str());
+        if let Ok(mut guard) = ACTIVE_SESSIONS.lock() {
+            guard.remove(path.as_str());
+        }
+        emit_screencast_state();
         let _ = server.remove::<PortalSession, _>(&path).await;
         Ok(())
     }

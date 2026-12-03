@@ -37,6 +37,8 @@ pub mod dbus_screencast;
 pub mod evdev_pad;
 #[cfg(target_os = "linux")]
 pub mod evdev_mouse;
+#[cfg(target_os = "linux")]
+pub mod evdev_touch;
 
 use crate::window_state::WindowStateManager;
 pub use app::*;
@@ -565,6 +567,40 @@ impl WindowHandle {
             let _ = proxy.send_event(EngineCommand::ApplyHostUpscale {
                 window_id: self.id.clone(),
                 config_json,
+            });
+        }
+    }
+
+    /// Apply runtime Atrium input config (touchNative, touchDebounceMs, touchRotation, evdevMouse, mouseSensitivity).
+    #[napi]
+    pub fn set_atrium_input_config(&self, config_json: String) {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config_json;
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(EngineCommand::SetAtriumInputConfig {
+                window_id: self.id.clone(),
+                config_json,
+            });
+        }
+    }
+
+    /// Apply runtime frame pacing override ("auto" | "vrr" | "fixed").
+    #[napi]
+    pub fn set_pacing_policy(&self, policy: String) {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = policy;
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(EngineCommand::SetPacingPolicy {
+                window_id: self.id.clone(),
+                policy,
             });
         }
     }

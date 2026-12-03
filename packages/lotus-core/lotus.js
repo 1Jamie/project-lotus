@@ -3003,6 +3003,24 @@ class ServoWindow extends EventEmitter {
     }
 
     /**
+     * Apply runtime Atrium input settings (native touch, debounce, rotation, evdev mouse, sensitivity).
+     * @param {object} cfg
+     */
+    setAtriumInputConfig(cfg = {}) {
+        if (!this.handle || typeof this.handle.setAtriumInputConfig !== 'function') return;
+        this.handle.setAtriumInputConfig(JSON.stringify(cfg || {}));
+    }
+
+    /**
+     * Apply runtime frame pacing override ('auto' | 'vrr' | 'fixed').
+     * @param {string} policy
+     */
+    setPacingPolicy(policy = 'auto') {
+        if (!this.handle || typeof this.handle.setPacingPolicy !== 'function') return;
+        this.handle.setPacingPolicy(String(policy || 'auto'));
+    }
+
+    /**
      * Enable or disable the 32x18 compositor probe on the primary game surface.
      * @param {boolean} enabled
      * @param {number} [intervalMs=200]
