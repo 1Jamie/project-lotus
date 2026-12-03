@@ -465,6 +465,15 @@ impl TouchDeviceState {
                     s.raw_y = value;
                     s.dirty_pos = true;
                 }
+                (EV_KEY, BTN_TOUCH) if value == 0 => {
+                    for s in &mut self.slots {
+                        if s.was_down {
+                            s.tracking_id = -1;
+                            s.pending_old_up = true;
+                            s.pending_new_down = false;
+                        }
+                    }
+                }
                 _ => {}
             }
         } else {

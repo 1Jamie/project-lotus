@@ -971,9 +971,12 @@ pub struct WindowInstance {
     pub active_pane_id: String,
     pub primary_pane_id: String,
     pub last_mouse_down_pane_id: Option<String>,
+    pub pressed_mouse_buttons: Vec<(winit::event::MouseButton, String)>,
     pub active_touches: HashMap<u64, String>,
     #[cfg(target_os = "linux")]
     pub pressed_external_buttons: Vec<(String, u32)>,
+    #[cfg(target_os = "linux")]
+    pub pressed_external_keys: Vec<(String, u32)>,
     pub rendering_context: Rc<WindowRenderingContext>,
     pub gl: Arc<glow::Context>,
     pub window: Arc<Window>,

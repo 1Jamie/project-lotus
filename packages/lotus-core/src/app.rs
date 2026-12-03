@@ -1247,6 +1247,7 @@ fn nest_apply_game_mode(
     // Leaving game: drop nest keyboard so overlay/Servo can type. Pointer seat
     // on the primary stays put — tearing it down desynced OW cursor/lock shoes.
     if leaving_game {
+        nest_release_all_external_keys(instance);
         if let Some(ref ws) = instance.nested_compositor {
             ws.lock().clear_keyboard_focus();
         }
@@ -1254,6 +1255,7 @@ fn nest_apply_game_mode(
     }
     if mode {
         nest_release_all_external_buttons(instance, instance.window.scale_factor() as f32);
+        nest_release_all_external_keys(instance);
         // Drop text-input before the game seat is restored. A late commit must
         // not type into the game, and game mode keeps the wl_keyboard path.
         nest_set_overlay_text_input(instance, false);
@@ -1867,7 +1869,41 @@ fn nest_release_all_external_buttons(instance: &mut WindowInstance, scale_factor
     }
     instance.is_mouse_down = false;
     instance.last_mouse_down_pane_id = None;
+    instance.pressed_mouse_buttons.clear();
     instance.active_touches.clear();
+}
+
+#[cfg(target_os = "linux")]
+fn track_external_key(instance: &mut WindowInstance, pane_id: &str, keycode: u32, pressed: bool) {
+    if pressed {
+        if !instance
+            .pressed_external_keys
+            .iter()
+            .any(|(id, kc)| id == pane_id && *kc == keycode)
+        {
+            instance
+                .pressed_external_keys
+                .push((pane_id.to_string(), keycode));
+        }
+    } else {
+        instance
+            .pressed_external_keys
+            .retain(|(id, kc)| !(id == pane_id && *kc == keycode));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn nest_release_all_external_keys(instance: &mut WindowInstance) {
+    let pressed = std::mem::take(&mut instance.pressed_external_keys);
+    for (pane_id, keycode) in pressed {
+        if let Some(pane) = instance.panes.get(&pane_id) {
+            if let Some(ref input) = pane.external_wayland_input {
+                input.send_keyboard_to_pane(&pane_id, keycode, false);
+            } else if let Some(ref ws) = pane.external_wayland_server {
+                ws.lock().send_keyboard_to_pane(&pane_id, keycode, false);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2432,6 +2468,7 @@ fn nest_route_cursor_moved(
 #[cfg(target_os = "linux")]
 fn nest_resolve_button_target(
     instance: &WindowInstance,
+    button: winit::event::MouseButton,
     is_pressed: bool,
     scale_factor: f32,
 ) -> Option<String> {
@@ -2439,7 +2476,12 @@ fn nest_resolve_button_target(
         hit_test_pointer_pane(instance, instance.last_mouse_pos, scale_factor, true)
             .map(|p| p.id.clone())
     } else {
-        instance.last_mouse_down_pane_id.clone()
+        instance
+            .pressed_mouse_buttons
+            .iter()
+            .rfind(|(b, _)| *b == button)
+            .map(|(_, id)| id.clone())
+            .or_else(|| instance.last_mouse_down_pane_id.clone())
     }
 }
 
@@ -2452,7 +2494,8 @@ fn nest_route_mouse_button(
     is_pressed: bool,
     scale_factor: f32,
 ) {
-    let Some(target_id) = nest_resolve_button_target(instance, is_pressed, scale_factor) else {
+    let Some(target_id) = nest_resolve_button_target(instance, button, is_pressed, scale_factor)
+    else {
         return;
     };
     if is_pressed {
@@ -2466,11 +2509,25 @@ fn nest_route_mouse_button(
                 None
             });
         }
+        instance
+            .pressed_mouse_buttons
+            .retain(|(b, _)| *b != button);
+        instance
+            .pressed_mouse_buttons
+            .push((button, target_id.clone()));
         instance.last_mouse_down_pane_id = Some(target_id.clone());
+        instance.is_mouse_down = true;
         // Click-to-focus: sticky until the next overlay click (or return to game mode).
         nest_set_keyboard_focus(instance, &target_id);
     } else {
-        instance.last_mouse_down_pane_id = None;
+        instance
+            .pressed_mouse_buttons
+            .retain(|(b, _)| *b != button);
+        instance.last_mouse_down_pane_id = instance
+            .pressed_mouse_buttons
+            .last()
+            .map(|(_, id)| id.clone());
+        instance.is_mouse_down = !instance.pressed_mouse_buttons.is_empty();
     }
     let pointer_plan = instance.panes.get(&target_id).map(|pane| {
         let (px, py, pw, ph) = nest_pane_hit_rect(instance, pane, scale_factor);
@@ -4264,9 +4321,12 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     active_pane_id: primary_pane_id.clone(),
                     primary_pane_id,
                     last_mouse_down_pane_id: None,
+                    pressed_mouse_buttons: Vec::new(),
                     active_touches: HashMap::new(),
                     #[cfg(target_os = "linux")]
                     pressed_external_buttons: Vec::new(),
+                    #[cfg(target_os = "linux")]
+                    pressed_external_keys: Vec::new(),
                     rendering_context,
                     gl,
                     window: window.clone(),
@@ -8205,7 +8265,22 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 return;
                             }
                         }
-                        instance.is_mouse_down = is_pressed;
+                        if is_pressed {
+                            instance
+                                .pressed_mouse_buttons
+                                .retain(|(b, _)| *b != button);
+                            if let Some(ref target_id) = instance.last_mouse_down_pane_id {
+                                instance
+                                    .pressed_mouse_buttons
+                                    .push((button, target_id.clone()));
+                            }
+                            instance.is_mouse_down = true;
+                        } else {
+                            instance
+                                .pressed_mouse_buttons
+                                .retain(|(b, _)| *b != button);
+                            instance.is_mouse_down = !instance.pressed_mouse_buttons.is_empty();
+                        }
                         let scale_factor = instance.window.scale_factor() as f32;
 
                         #[cfg(target_os = "linux")]
@@ -8643,14 +8718,6 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         }
                     },
                     WindowEvent::MouseWheel { delta, .. } => {
-                        #[cfg(target_os = "linux")]
-                        if nest_in_overlay_input_mode(instance)
-                            && crate::evdev_touch::is_pointer_suppressed(
-                                crate::pacing::clock_monotonic_ns(),
-                            )
-                        {
-                            return;
-                        }
                         let scale_factor = instance.window.scale_factor() as f32;
                         // Servo path: ~100 CSS px per wheel notch as device pixels.
                         // Nest path must NOT reuse these — Wayland wheel clients treat
@@ -9016,6 +9083,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     instance,
                                     instance.window.scale_factor() as f32,
                                 );
+                                #[cfg(target_os = "linux")]
+                                nest_release_all_external_keys(instance);
                             }
                             // Kick a redraw so focused remotes resume at full rate immediately.
                             // Gamescope often never delivers Focused(true) to X11 clients.
@@ -9246,23 +9315,21 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                         if let Some(scancode) = event.physical_key.to_scancode() {
                                             let is_pressed =
                                                 event.state == winit::event::ElementState::Pressed;
-                                            input.send_keyboard_to_pane(
-                                                game_id,
-                                                scancode + 8,
-                                                is_pressed,
-                                            );
+                                            let kc = scancode + 8;
+                                            let gid = game_id.clone();
+                                            let inp = input.clone();
+                                            inp.send_keyboard_to_pane(&gid, kc, is_pressed);
+                                            track_external_key(instance, &gid, kc, is_pressed);
                                         }
                                         return;
                                     } else if let Some(ref ws) = pane.external_wayland_server {
                                         use winit::platform::scancode::PhysicalKeyExtScancode;
                                         if let Some(scancode) = event.physical_key.to_scancode() {
                                             let is_pressed = event.state == winit::event::ElementState::Pressed;
-                                            let server = ws.lock();
-                                            server.send_keyboard_to_pane(
-                                                game_id,
-                                                scancode + 8,
-                                                is_pressed,
-                                            );
+                                            let kc = scancode + 8;
+                                            let gid = game_id.clone();
+                                            ws.lock().send_keyboard_to_pane(&gid, kc, is_pressed);
+                                            track_external_key(instance, &gid, kc, is_pressed);
                                         }
                                         return;
                                     }
@@ -9315,6 +9382,33 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         #[cfg(not(target_os = "linux"))]
                         let keyboard_pane_id = Some(instance.active_pane_id.clone());
 
+                        #[cfg(target_os = "linux")]
+                        if event.state == winit::event::ElementState::Released {
+                            use winit::platform::scancode::PhysicalKeyExtScancode;
+                            if let Some(scancode) = event.physical_key.to_scancode() {
+                                let kc = scancode + 8;
+                                let stale_panes: Vec<String> = instance
+                                    .pressed_external_keys
+                                    .iter()
+                                    .filter(|(pid, k)| {
+                                        *k == kc
+                                            && keyboard_pane_id.as_deref() != Some(pid.as_str())
+                                    })
+                                    .map(|(pid, _)| pid.clone())
+                                    .collect();
+                                for pid in stale_panes {
+                                    if let Some(pane) = instance.panes.get(&pid) {
+                                        if let Some(ref input) = pane.external_wayland_input {
+                                            input.send_keyboard_to_pane(&pid, kc, false);
+                                        } else if let Some(ref ws) = pane.external_wayland_server {
+                                            ws.lock().send_keyboard_to_pane(&pid, kc, false);
+                                        }
+                                    }
+                                    track_external_key(instance, &pid, kc, false);
+                                }
+                            }
+                        }
+
                         if let Some(ref keyboard_pane_id) = keyboard_pane_id {
                             if let Some(pane) = instance.panes.get(keyboard_pane_id) {
                                 #[cfg(target_os = "linux")]
@@ -9327,11 +9421,11 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     if let Some(scancode) = event.physical_key.to_scancode() {
                                         let is_pressed =
                                             event.state == winit::event::ElementState::Pressed;
-                                        input.send_keyboard_to_pane(
-                                            &pane.id,
-                                            scancode + 8,
-                                            is_pressed,
-                                        );
+                                        let kc = scancode + 8;
+                                        let pid = pane.id.clone();
+                                        let inp = input.clone();
+                                        inp.send_keyboard_to_pane(&pid, kc, is_pressed);
+                                        track_external_key(instance, &pid, kc, is_pressed);
                                     }
                                     return;
                                 } else if let Some(ref ws) = pane.external_wayland_server {
@@ -9343,12 +9437,10 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     if let Some(scancode) = event.physical_key.to_scancode() {
                                         let is_pressed =
                                             event.state == winit::event::ElementState::Pressed;
-                                        let server = ws.lock();
-                                        server.send_keyboard_to_pane(
-                                            &pane.id,
-                                            scancode + 8,
-                                            is_pressed,
-                                        );
+                                        let kc = scancode + 8;
+                                        let pid = pane.id.clone();
+                                        ws.lock().send_keyboard_to_pane(&pid, kc, is_pressed);
+                                        track_external_key(instance, &pid, kc, is_pressed);
                                     }
                                     return;
                                 }
