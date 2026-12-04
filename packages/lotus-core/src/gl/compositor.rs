@@ -149,6 +149,89 @@ pub fn ack_presented_scene(
     }
 }
 
+fn maybe_draw_pane_backdrop_blur(
+    instance: &mut WindowInstance,
+    cfg: Option<crate::gl::kawase::BackdropBlurConfig>,
+    pane_tex: glow::NativeTexture,
+    layout_px: i32,
+    layout_py: i32,
+    layout_pw: i32,
+    layout_ph: i32,
+    active_w: u32,
+    active_h: u32,
+    flip_y: i32,
+) {
+    maybe_draw_pane_backdrop_blur_ext(
+        instance,
+        cfg,
+        pane_tex,
+        glow::TEXTURE_2D,
+        layout_px,
+        layout_py,
+        layout_pw,
+        layout_ph,
+        layout_px,
+        layout_py,
+        layout_pw,
+        layout_ph,
+        active_w,
+        active_h,
+        flip_y,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_draw_pane_backdrop_blur_ext(
+    instance: &mut WindowInstance,
+    cfg: Option<crate::gl::kawase::BackdropBlurConfig>,
+    pane_tex: glow::NativeTexture,
+    pane_target: u32,
+    viewport_px: i32,
+    viewport_py: i32,
+    viewport_pw: i32,
+    viewport_ph: i32,
+    clip_px: i32,
+    clip_py: i32,
+    clip_pw: i32,
+    clip_ph: i32,
+    active_w: u32,
+    active_h: u32,
+    flip_y: i32,
+) {
+    let Some(blur_cfg) = cfg else {
+        return;
+    };
+    let (Some(comp_vao), Some(scene_fbo), Some(scene_tex)) =
+        (instance.comp_vao, instance.scene_fbo, instance.scene_tex)
+    else {
+        return;
+    };
+    if instance.kawase_blur.is_none() {
+        instance.kawase_blur = crate::gl::kawase::KawaseBlur::new(instance.gl.clone());
+    }
+    if let Some(ref mut kawase) = instance.kawase_blur {
+        kawase.draw_backdrop_ext(
+            comp_vao,
+            scene_fbo,
+            scene_tex,
+            active_w,
+            active_h,
+            pane_tex,
+            pane_target,
+            viewport_px,
+            viewport_py,
+            viewport_pw,
+            viewport_ph,
+            clip_px,
+            clip_py,
+            clip_pw,
+            clip_ph,
+            flip_y,
+            blur_cfg,
+        );
+    }
+}
+
 fn draw_pane_texture(
     instance: &WindowInstance,
     tex: glow::NativeTexture,
@@ -1160,10 +1243,11 @@ pub fn composite_panes_to_scene(
                 },
             }
 
-            let (layout_px, layout_py, layout_pw, layout_ph, plan) = {
+            let (layout_px, layout_py, layout_pw, layout_ph, backdrop_blur, plan) = {
                 let Some(pane) = instance.panes.get(&id) else {
                     continue;
                 };
+                let backdrop_blur = pane.backdrop_blur;
                 let composite_visible = instance
                     .staged_layout
                     .panes
@@ -1369,12 +1453,24 @@ pub fn composite_panes_to_scene(
                         DrawPlan::Skip
                     }
                 };
-                (layout_px, layout_py, layout_pw, layout_ph, plan)
+                (layout_px, layout_py, layout_pw, layout_ph, backdrop_blur, plan)
             };
 
             match plan {
                 DrawPlan::Skip => {}
                 DrawPlan::Remote { tex } => {
+                    maybe_draw_pane_backdrop_blur(
+                        instance,
+                        backdrop_blur,
+                        tex,
+                        layout_px,
+                        layout_py,
+                        layout_pw,
+                        layout_ph,
+                        active_w,
+                        active_h,
+                        1,
+                    );
                     draw_pane_texture(
                         instance,
                         tex,
@@ -1405,6 +1501,18 @@ pub fn composite_panes_to_scene(
                     }
                 }
                 DrawPlan::LocalFreeze { tex } => {
+                    maybe_draw_pane_backdrop_blur(
+                        instance,
+                        backdrop_blur,
+                        tex,
+                        layout_px,
+                        layout_py,
+                        layout_pw,
+                        layout_ph,
+                        active_w,
+                        active_h,
+                        0,
+                    );
                     draw_pane_texture(
                         instance,
                         tex,
@@ -1417,6 +1525,18 @@ pub fn composite_panes_to_scene(
                     );
                 }
                 DrawPlan::LocalLive { tex, capture } => {
+                    maybe_draw_pane_backdrop_blur(
+                        instance,
+                        backdrop_blur,
+                        tex,
+                        layout_px,
+                        layout_py,
+                        layout_pw,
+                        layout_ph,
+                        active_w,
+                        active_h,
+                        0,
+                    );
                     draw_pane_texture(
                         instance,
                         tex,
@@ -1587,6 +1707,25 @@ pub fn composite_panes_to_scene(
                                 target == GL_TEXTURE_EXTERNAL_OES
                             );
                         }
+                    }
+                    if !opaque {
+                        maybe_draw_pane_backdrop_blur_ext(
+                            instance,
+                            backdrop_blur,
+                            tex,
+                            target,
+                            vp_x,
+                            vp_y,
+                            vp_w,
+                            vp_h,
+                            dx,
+                            dy,
+                            dw,
+                            dh,
+                            active_w,
+                            active_h,
+                            flip_y,
+                        );
                     }
                     draw_pane_texture_ext_clipped(
                         instance,

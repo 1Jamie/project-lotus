@@ -210,6 +210,11 @@ pub enum EngineCommand {
     EndLayoutBatch(String), // window_id — flush one recalculate_layout
     SetPaneVisible(String, String, bool), // window_id, pane_id, visible
     SetPanePassthrough(String, String, bool), // window_id, pane_id, pointer_passthrough
+    SetPaneBackdropBlur(
+        String,
+        String,
+        Option<crate::gl::kawase::BackdropBlurConfig>,
+    ), // window_id, pane_id, blur config
     FocusPane(String, String), // window_id, pane_id
     #[cfg(target_os = "linux")]
     AttachRemotePaneInput(String, String, std::os::unix::io::RawFd), // window_id, pane_id, fd
@@ -838,8 +843,10 @@ fn nest_teardown_window(instance: &mut WindowInstance) {
     crate::evdev_touch::set_active(false);
     // Children first while the nested display is still alive.
     for pane in instance.panes.values_mut() {
-        if let Some(pid) = pane.external_child_pid.take() {
-            crate::window::terminate_external_child(pid);
+        let pid = pane.external_child_pid.take().unwrap_or(0);
+        let tag = pane.external_session_tag.take();
+        if pid > 0 || tag.is_some() {
+            crate::window::terminate_external_child(pid, tag.as_deref());
         }
         pane.external_wayland_input = None;
         pane.external_wayland_server = None;
@@ -4222,6 +4229,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         needs_repaint_since: None,
                         is_visible: false,
                         pointer_passthrough: false,
+                        backdrop_blur: None,
                         drag_regions: Vec::new(),
                         no_drag_regions: Vec::new(),
                         offscreen_ctx: p_offscreen,
@@ -4255,6 +4263,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         external_wayland_input: None,
                         #[cfg(target_os = "linux")]
                         external_child_pid: None,
+                        #[cfg(target_os = "linux")]
+                        external_session_tag: None,
                         #[cfg(target_os = "linux")]
                         external_follow_dock: false,
                         #[cfg(target_os = "linux")]
@@ -4461,6 +4471,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     upscale_temp_size: None,
                     #[cfg(target_os = "linux")]
                     anime4k_pipeline: None,
+                    kawase_blur: None,
                     comp_fbo: None,
                     comp_tex: None,
                     comp_vao: None,
@@ -5073,6 +5084,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         needs_repaint_since: None,
                         is_visible: false,
                         pointer_passthrough: false,
+                        backdrop_blur: None,
                         drag_regions: Vec::new(),
 
                         no_drag_regions: Vec::new(),
@@ -5107,6 +5119,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         external_wayland_input: None,
                         #[cfg(target_os = "linux")]
                         external_child_pid: None,
+                        #[cfg(target_os = "linux")]
+                        external_session_tag: None,
                         #[cfg(target_os = "linux")]
                         external_follow_dock: false,
                         #[cfg(target_os = "linux")]
@@ -5194,6 +5208,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         needs_repaint_since: None,
                         is_visible: visible,
                         pointer_passthrough: false,
+                        backdrop_blur: None,
                         drag_regions: Vec::new(),
                         no_drag_regions: Vec::new(),
                         offscreen_ctx,
@@ -5228,6 +5243,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         external_wayland_input: None,
                         #[cfg(target_os = "linux")]
                         external_child_pid: None,
+                        #[cfg(target_os = "linux")]
+                        external_session_tag: None,
                         #[cfg(target_os = "linux")]
                         external_follow_dock: false,
                         #[cfg(target_os = "linux")]
@@ -5391,6 +5408,14 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     );
 
                     let mut child_pid: Option<u32> = None;
+                    static EXTERNAL_SESSION_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let session_tag = format!(
+                        "{}-{}-{}",
+                        std::process::id(),
+                        pane_id,
+                        EXTERNAL_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    );
                     {
                         let isolated_runtime = wayland_server.lock().runtime_dir.clone();
                         let wayland_display = pane_socket_name;
@@ -5436,17 +5461,20 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
 
                         let mut cmd = std::process::Command::new(&command);
                         cmd.args(&effective_args);
+                        cmd.env("LOTUS_NEST_SESSION", &session_tag);
                         // Spawn-env bag (e.g. DISCORDO_TOKEN) — never put secrets on argv.
                         for (k, v) in &child_env {
                             cmd.env(k, v);
                         }
                         // Own process group so teardown can SIGTERM/SIGKILL the whole tree
-                        // (Proton → wineserver → game), not just the launcher PID.
+                        // (Proton → wineserver → game), not just the launcher PID, plus
+                        // PDEATHSIG so a hard host death also signals the child.
                         #[cfg(unix)]
                         {
                             use std::os::unix::process::CommandExt;
                             unsafe {
                                 cmd.pre_exec(|| {
+                                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                                     if libc::setpgid(0, 0) != 0 {
                                         return Err(std::io::Error::last_os_error());
                                     }
@@ -5699,6 +5727,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         needs_repaint_since: None,
                         is_visible: visible,
                         pointer_passthrough: false,
+                        backdrop_blur: None,
                         drag_regions: Vec::new(),
                         no_drag_regions: Vec::new(),
                         offscreen_ctx,
@@ -5728,6 +5757,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         external_wayland_server: Some(wayland_server),
                         external_wayland_input: Some(wayland_input_handle),
                         external_child_pid: child_pid,
+                        external_session_tag: Some(session_tag),
                         external_follow_dock: overlay_follow,
                         external_client_upscale_sgsr: client_upscale_sgsr,
                         overlay_resize: overlay_resize.clone(),
@@ -6370,6 +6400,14 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     }
                 }
             },
+            EngineCommand::SetPaneBackdropBlur(window_id, pane_id, blur_cfg) => {
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    if let Some(pane) = instance.panes.get_mut(&pane_id) {
+                        pane.backdrop_blur = blur_cfg;
+                        instance.window.request_redraw();
+                    }
+                }
+            },
             #[cfg(target_os = "linux")]
             EngineCommand::CoverRemoteWithCrashChrome {
                 window_id,
@@ -6847,6 +6885,11 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                 s.window_states.save_window_state(&uuid, window_state);
                             }
                         }
+                        if let Some(mut closing) = self.windows.remove(&uuid) {
+                            #[cfg(target_os = "linux")]
+                            nest_teardown_window(&mut closing);
+                        }
+                        self.winit_id_to_uuid.remove(&window_id);
                         let mut close_msg = Vec::new();
                         if rmp_serde::encode::write(&mut close_msg, &serde_json::json!({"event": "window-closed", "window_id": uuid})).is_ok() {
                             let mut wrapped = Vec::with_capacity(close_msg.len() + 1);
@@ -6854,11 +6897,6 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             wrapped.extend(close_msg);
                             self.callback.call((uuid.clone(), vec![wrapped.into()]), ThreadsafeFunctionCallMode::NonBlocking);
                         }
-                        if let Some(mut closing) = self.windows.remove(&uuid) {
-                            #[cfg(target_os = "linux")]
-                            nest_teardown_window(&mut closing);
-                        }
-                        self.winit_id_to_uuid.remove(&window_id);
                         info!("Rust: Window '{}' closed. {} windows remaining", uuid, self.windows.len());
 
                         // Clean up per-window metadata to avoid unbounded growth

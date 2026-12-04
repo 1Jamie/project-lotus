@@ -101,6 +101,15 @@ pub fn associate_gpu_webgl_broker_pane(_fd: i32, _pane_id: String) -> napi::Resu
 }
 
 
+#[napi(object)]
+pub struct JsBackdropBlurOptions {
+    pub enabled: Option<bool>,
+    pub passes: Option<u32>,
+    pub offset: Option<f64>,
+    pub brightness: Option<f64>,
+    pub noise: Option<f64>,
+}
+
 #[napi]
 pub struct WindowHandle {
     id: String,
@@ -891,6 +900,41 @@ impl WindowHandle {
                 self.id.clone(),
                 pane_id,
                 passthrough,
+            ));
+        }
+    }
+
+    #[napi]
+    pub fn set_pane_backdrop_blur(
+        &self,
+        pane_id: String,
+        options: Option<JsBackdropBlurOptions>,
+    ) {
+        let cfg = options.and_then(|o| {
+            if o.enabled == Some(false) {
+                return None;
+            }
+            let d = crate::gl::kawase::BackdropBlurConfig::default();
+            Some(crate::gl::kawase::BackdropBlurConfig {
+                passes: o.passes.unwrap_or(d.passes).clamp(1, 4),
+                offset: o.offset.map(|v| v as f32).unwrap_or(d.offset).clamp(0.25, 8.0),
+                brightness: o
+                    .brightness
+                    .map(|v| v as f32)
+                    .unwrap_or(d.brightness)
+                    .clamp(0.05, 1.5),
+                noise: o
+                    .noise
+                    .map(|v| v as f32)
+                    .unwrap_or(d.noise)
+                    .clamp(0.0, 0.08),
+            })
+        });
+        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(EngineCommand::SetPaneBackdropBlur(
+                self.id.clone(),
+                pane_id,
+                cfg,
             ));
         }
     }

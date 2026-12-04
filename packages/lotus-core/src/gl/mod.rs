@@ -5,6 +5,7 @@ pub mod fsr1;
 pub mod game_activity;
 #[cfg(target_os = "linux")]
 pub mod anime4k;
+pub mod kawase;
 pub mod pane_context;
 #[cfg(target_os = "linux")]
 pub mod shm_consumer;

@@ -24,7 +24,9 @@ impl HostUpscale {
         match raw.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "none" | "bilinear" => Some(Self::Off),
             "1" | "on" | "sgsr" => Some(Self::Sgsr),
-            "asgsr" | "a-sgsr" | "a_sgsr" => Some(Self::Asgsr),
+            "asgsr" | "a-sgsr" | "a_sgsr" | "petal-sr" | "petalsr" | "petal_sr" => {
+                Some(Self::Asgsr)
+            }
             "fsr1" | "fsr" | "easu" => Some(Self::Fsr1),
             "anime4k" | "a4k" => Some(Self::Anime4k),
             _ => None,
@@ -107,11 +109,11 @@ fn default_asgsr_variance_floor() -> f32 {
 }
 
 fn default_asgsr_variance_ceil() -> f32 {
-    0.065
+    0.070
 }
 
 fn default_asgsr_diag_weight() -> f32 {
-    0.40
+    0.45
 }
 
 fn default_asgsr_dither_amp() -> f32 {
@@ -119,15 +121,15 @@ fn default_asgsr_dither_amp() -> f32 {
 }
 
 fn default_asgsr_tangent_shift() -> f32 {
-    0.35
+    0.40
 }
 
 fn default_asgsr_edge_sharpness() -> f32 {
-    0.35
+    0.90
 }
 
 fn default_asgsr_perceptual_noise() -> bool {
-    true
+    false
 }
 
 fn default_asgsr_perceptual_noise_amp() -> f32 {

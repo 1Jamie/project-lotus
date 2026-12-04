@@ -2233,6 +2233,14 @@ class Pane extends EventEmitter {
         }
     }
 
+    /** Configure GPU Dual-Kawase backdrop blur behind this pane's translucent regions. */
+    setBackdropBlur(options) {
+        this.backdropBlur = options || null;
+        if (this.window?.handle && typeof this.window.handle.setPaneBackdropBlur === 'function') {
+            this.window.handle.setPaneBackdropBlur(this.id, this.backdropBlur);
+        }
+    }
+
     isVisible() {
         return this.visible;
     }
@@ -3135,6 +3143,15 @@ class ServoWindow extends EventEmitter {
 
     getPane(id) {
         return this.panes.get(id);
+    }
+
+    /** Configure GPU Dual-Kawase backdrop blur behind a pane by id. */
+    setPaneBackdropBlur(paneId, options) {
+        const pane = this.panes.get(paneId);
+        if (pane) pane.backdropBlur = options || null;
+        if (this.handle && typeof this.handle.setPaneBackdropBlur === 'function') {
+            this.handle.setPaneBackdropBlur(String(paneId), options || null);
+        }
     }
 
     _queueLayoutMutation(fn) {

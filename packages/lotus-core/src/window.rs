@@ -814,6 +814,7 @@ pub struct PaneInstance {
     /// When true, hit-testing skips this pane so clicks fall through (crosshair, etc.).
     /// In atrium game_mode input already bypasses the stack; this matters in overlay/edit.
     pub pointer_passthrough: bool,
+    pub backdrop_blur: Option<crate::gl::kawase::BackdropBlurConfig>,
     pub drag_regions: Vec<euclid::Rect<f32, servo::DevicePixel>>,
     pub no_drag_regions: Vec<euclid::Rect<f32, servo::DevicePixel>>,
     pub offscreen_ctx: Rc<LotusPaneContext>,
@@ -858,44 +859,108 @@ pub struct PaneInstance {
     #[cfg(target_os = "linux")]
     pub external_child_pid: Option<u32>,
     #[cfg(target_os = "linux")]
+    pub external_session_tag: Option<String>,
+    #[cfg(target_os = "linux")]
     pub external_follow_dock: bool,
     #[cfg(target_os = "linux")]
     pub external_client_upscale_sgsr: bool,
     pub overlay_resize: Option<crate::overlay_resize::OverlayResizePolicy>,
 }
 
-/// Terminate an atrium external child (Proton/flatpak) and its process group.
-/// SIGTERM the group first, then SIGKILL after a short grace if still alive.
+/// Scan `/proc/<pid>/environ` for processes carrying `LOTUS_NEST_SESSION=<tag>`.
+/// Proton/Wine calls `setsid()` for `wineserver`, the game `.exe`, and crash handlers,
+/// escaping our `setpgid` process group; inherited env vars survive `setsid()`.
 #[cfg(target_os = "linux")]
-pub fn terminate_external_child(pid: u32) {
-    if pid == 0 {
+fn find_pids_with_session_tag(tag: &str) -> Vec<i32> {
+    let needle = format!("LOTUS_NEST_SESSION={}", tag);
+    let self_pid = std::process::id() as i32;
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let Ok(env_bytes) = std::fs::read(entry.path().join("environ")) else {
+            continue;
+        };
+        if env_bytes
+            .split(|&b| b == 0)
+            .any(|item| item == needle.as_bytes())
+        {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Terminate an atrium external child (Proton/flatpak), its process group, and any
+/// `setsid()` descendants carrying `LOTUS_NEST_SESSION=<session_tag>`.
+/// SIGTERM first, then SIGKILL after a short grace if anything remains alive.
+#[cfg(target_os = "linux")]
+pub fn terminate_external_child(pid: u32, session_tag: Option<&str>) {
+    if pid == 0 && session_tag.is_none() {
         return;
     }
     let pid_i = pid as i32;
+    let initial_tagged = session_tag.map(find_pids_with_session_tag).unwrap_or_default();
     unsafe {
-        // Process group (spawned with setpgid) — covers wineserver helpers.
-        let _ = libc::kill(-pid_i, libc::SIGTERM);
-        let _ = libc::kill(pid_i, libc::SIGTERM);
+        if pid > 0 {
+            // Process group (spawned with setpgid) — covers non-setsid helpers.
+            let _ = libc::kill(-pid_i, libc::SIGTERM);
+            let _ = libc::kill(pid_i, libc::SIGTERM);
+        }
+        for &p in &initial_tagged {
+            let _ = libc::kill(-p, libc::SIGTERM);
+            let _ = libc::kill(p, libc::SIGTERM);
+        }
     }
-    for _ in 0..20 {
-        let alive = unsafe { libc::kill(pid_i, 0) == 0 };
-        if !alive {
-            // Reap if we are parent; ignore ECHILD.
-            let mut status = 0;
+    for _ in 0..16 {
+        let mut status = 0;
+        let pid_alive = if pid > 0 {
             unsafe {
                 let _ = libc::waitpid(pid_i, &mut status, libc::WNOHANG);
+                libc::kill(pid_i, 0) == 0
             }
+        } else {
+            false
+        };
+        let tagged_alive = session_tag
+            .map(|t| !find_pids_with_session_tag(t).is_empty())
+            .unwrap_or(false);
+        if !pid_alive && !tagged_alive {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    let remaining = session_tag.map(find_pids_with_session_tag).unwrap_or_default();
     unsafe {
-        let _ = libc::kill(-pid_i, libc::SIGKILL);
-        let _ = libc::kill(pid_i, libc::SIGKILL);
-        let mut status = 0;
-        let _ = libc::waitpid(pid_i, &mut status, libc::WNOHANG);
+        if pid > 0 {
+            let _ = libc::kill(-pid_i, libc::SIGKILL);
+            let _ = libc::kill(pid_i, libc::SIGKILL);
+        }
+        for &p in &remaining {
+            let _ = libc::kill(-p, libc::SIGKILL);
+            let _ = libc::kill(p, libc::SIGKILL);
+        }
+        if pid > 0 {
+            let mut status = 0;
+            let _ = libc::waitpid(pid_i, &mut status, libc::WNOHANG);
+        }
     }
-    log::info!("[lotus-nest] terminated external child pid {}", pid);
+    log::info!(
+        "[lotus-nest] terminated external child pid {} session={:?} (swept {} tagged)",
+        pid,
+        session_tag,
+        remaining.len()
+    );
 }
 
 impl Drop for PaneInstance {
@@ -907,8 +972,12 @@ impl Drop for PaneInstance {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Some(pid) = self.external_child_pid.take() {
-            terminate_external_child(pid);
+        {
+            let pid = self.external_child_pid.take().unwrap_or(0);
+            let tag = self.external_session_tag.take();
+            if pid > 0 || tag.is_some() {
+                terminate_external_child(pid, tag.as_deref());
+            }
         }
     }
 }
@@ -1121,6 +1190,7 @@ pub struct WindowInstance {
     pub upscale_temp_size: Option<(u32, u32)>,
     #[cfg(target_os = "linux")]
     pub anime4k_pipeline: Option<crate::gl::anime4k::Anime4kPipeline>,
+    pub kawase_blur: Option<crate::gl::kawase::KawaseBlur>,
     pub comp_fbo: Option<glow::NativeFramebuffer>,
     pub comp_tex: Option<glow::NativeTexture>,
     pub comp_vao: Option<glow::VertexArray>,
