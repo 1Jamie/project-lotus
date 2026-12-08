@@ -865,6 +865,10 @@ pub struct PaneInstance {
     #[cfg(target_os = "linux")]
     pub external_client_upscale_sgsr: bool,
     pub overlay_resize: Option<crate::overlay_resize::OverlayResizePolicy>,
+    /// Keep surface alive (un-suspended + low-cadence frame callbacks) when hidden.
+    pub keep_alive_when_hidden: bool,
+    /// Route passive Game Mode evdev wl_touch inside this pane's visible rect.
+    pub game_mode_touch: bool,
 }
 
 /// Scan `/proc/<pid>/environ` for processes carrying `LOTUS_NEST_SESSION=<tag>`.
@@ -2504,6 +2508,8 @@ pub struct WindowOptions {
     pub trusted_origins: Option<Vec<String>>,
     /// Optional virtual layout tree from LayoutBuilder.config().layout (JSON string).
     pub layout: Option<String>,
+    /// Optional JS preload script injected before document parsing.
+    pub preload_script: Option<String>,
 }
 
 #[napi(object)]
@@ -2519,6 +2525,7 @@ pub struct PaneOptions {
     pub visible: bool,
     pub anchor: Option<u32>,
     pub dock_order: Option<u32>,
+    pub preload_script: Option<String>,
 }
 
 impl Default for WindowOptions {
@@ -2548,6 +2555,7 @@ impl Default for WindowOptions {
             scrollbar_width: None,
             trusted_origins: None,
             layout: None,
+            preload_script: None,
         }
     }
 }

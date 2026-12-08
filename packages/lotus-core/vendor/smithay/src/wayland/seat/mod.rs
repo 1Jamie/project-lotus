@@ -151,7 +151,9 @@ pub struct SeatGlobalData<D: SeatHandler> {
 
 impl<D: SeatHandler> fmt::Debug for SeatGlobalData<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SeatGlobalData").field("arc", &self.arc).finish()
+        f.debug_struct("SeatGlobalData")
+            .field("arc", &self.arc)
+            .finish()
     }
 }
 
@@ -173,7 +175,12 @@ impl<D: SeatHandler + 'static> SeatState<D> {
     {
         let Seat { arc } = self.new_seat(name);
 
-        let global_id = display.create_global::<D, _, _>(9, SeatGlobalData { arc: arc.clone() });
+        let global_id = display.create_global::<D, _, _>(
+            9,
+            SeatGlobalData {
+                arc: arc.clone(),
+            },
+        );
         arc.inner.lock().unwrap().global = Some(global_id);
 
         Seat { arc }

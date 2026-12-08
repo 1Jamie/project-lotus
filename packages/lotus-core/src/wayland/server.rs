@@ -1,6 +1,6 @@
 //! Embedded Wayland server state and protocol handlers using Smithay.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use crossbeam_channel::Sender;
@@ -30,7 +30,8 @@ use smithay::backend::renderer::utils::{
     on_commit_buffer_handler, with_renderer_surface_state, Buffer as RendererBuffer,
 };
 use smithay::wayland::compositor::{
-    with_states, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+    get_parent, with_states, CompositorClientState, CompositorHandler, CompositorState,
+    SubsurfaceCachedState, SurfaceAttributes, SUBSURFACE_ROLE,
 };
 use smithay::wayland::selection::data_device::{
     set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
@@ -66,6 +67,7 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server;
 use wayland_server::protocol::wl_buffer::WlBuffer;
 use wayland_server::protocol::wl_callback::WlCallback;
+use wayland_server::protocol::wl_output::WlOutput;
 use wayland_server::protocol::wl_seat::WlSeat;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Client, DisplayHandle, Resource};
@@ -222,6 +224,32 @@ impl PopupRecord {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SubsurfaceRecord {
+    pub surface: WlSurface,
+    pub pane_id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub mapped: bool,
+}
+
+fn point_in_surface_rect(x: f64, y: f64, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+    rw > 0
+        && rh > 0
+        && x >= rx as f64
+        && x < (rx + rw) as f64
+        && y >= ry as f64
+        && y < (ry + rh) as f64
+}
+
+pub struct VirtualSeatState {
+    pub seat: Seat<LotusWaylandState>,
+    pub focused_surface: Option<WlSurface>,
+    pub last_pointer_focus: Option<WlSurface>,
+}
+
 pub struct LotusWaylandState {
     pub display_handle: DisplayHandle,
     pub compositor_state: CompositorState,
@@ -232,6 +260,12 @@ pub struct LotusWaylandState {
     pub shm_state: ShmState,
     pub seat_state: SeatState<Self>,
     pub seat: Seat<Self>,
+    pub virtual_seats: HashMap<String, VirtualSeatState>,
+    pub virtual_seat_pane_ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    pub keep_alive_panes: HashSet<String>,
+    pub hidden_panes: HashSet<String>,
+    pub active_touch_slots: HashMap<u32, String>,
+    pub dirty_virtual_touch_panes: HashSet<String>,
     /// wl_data_device_manager — GTK4 will not open a display without it.
     #[allow(dead_code)]
     pub data_device_state: DataDeviceState,
@@ -267,11 +301,13 @@ pub struct LotusWaylandState {
     pub last_surface_geometry: HashMap<u32, Option<(i32, i32, u32, u32)>>,
     pub popup_records: HashMap<u32, PopupRecord>,
     pub popup_order: Vec<u32>,
+    pub subsurface_records: HashMap<u32, SubsurfaceRecord>,
+    pub subsurface_order: Vec<u32>,
     pub swallowed_dismiss_button: Option<u32>,
     pub x11_surfaces: HashMap<u32, X11Surface>,
     pub pane_toplevel_stacks: HashMap<String, Vec<u32>>,
     pub focused_surface: Option<WlSurface>,
-    pub pending_frame_callbacks: Arc<Mutex<Vec<WlCallback>>>,
+    pub pending_frame_callbacks: Arc<Mutex<HashMap<Option<String>, Vec<WlCallback>>>>,
     pub active_dmabuf: Option<Dmabuf>,
     pub previous_dmabuf: Option<Dmabuf>,
     /// Locked vsync: wl_buffers kept alive until a strictly newer frame is presented.
@@ -396,6 +432,8 @@ impl LotusWaylandState {
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let mut seat_state = SeatState::new();
+        let virtual_seat_pane_ids: Arc<parking_lot::Mutex<HashSet<String>>> =
+            Arc::new(parking_lot::Mutex::new(HashSet::new()));
         let mut seat = seat_state.new_wl_seat(&display_handle, "lotus-nest-seat");
 
         let _ = seat.add_keyboard(Default::default(), 200, 25);
@@ -458,6 +496,12 @@ impl LotusWaylandState {
             shm_state,
             seat_state,
             seat,
+            virtual_seats: HashMap::new(),
+            virtual_seat_pane_ids,
+            keep_alive_panes: HashSet::new(),
+            hidden_panes: HashSet::new(),
+            active_touch_slots: HashMap::new(),
+            dirty_virtual_touch_panes: HashSet::new(),
             data_device_state,
             cursor_shape_manager_state,
             output_manager_state,
@@ -477,11 +521,13 @@ impl LotusWaylandState {
             last_surface_geometry: HashMap::new(),
             popup_records: HashMap::new(),
             popup_order: Vec::new(),
+            subsurface_records: HashMap::new(),
+            subsurface_order: Vec::new(),
             swallowed_dismiss_button: None,
             x11_surfaces: HashMap::new(),
             pane_toplevel_stacks: HashMap::new(),
             focused_surface: None,
-            pending_frame_callbacks: Arc::new(Mutex::new(Vec::new())),
+            pending_frame_callbacks: Arc::new(Mutex::new(HashMap::new())),
             active_dmabuf: None,
             previous_dmabuf: None,
             buffer_holds: HashMap::new(),
@@ -593,12 +639,50 @@ impl LotusWaylandState {
         );
     }
 
-    /// Dispatch frame done callbacks (`wl_callback.done`) to unfreeze client swapchain.
+    /// Dispatch frame done callbacks (`wl_callback.done`) for visible panes (and untagged surfaces).
     pub fn send_frame_callbacks(&self, timestamp_ms: u32) {
-        let mut cbs = self.pending_frame_callbacks.lock().unwrap();
-        for cb in cbs.drain(..) {
-            cb.done(timestamp_ms);
+        let mut map = self.pending_frame_callbacks.lock().unwrap();
+        let keys_to_drain: Vec<Option<String>> = map
+            .keys()
+            .filter(|k| match k {
+                Some(pid) => !self.hidden_panes.contains(pid),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        for key in keys_to_drain {
+            if let Some(cbs) = map.remove(&key) {
+                for cb in cbs {
+                    cb.done(timestamp_ms);
+                }
+            }
         }
+    }
+
+    /// Low-cadence frame callbacks for hidden panes marked `keep_alive_when_hidden`.
+    pub fn send_keep_alive_frame_callbacks(&self, timestamp_ms: u32) {
+        let mut map = self.pending_frame_callbacks.lock().unwrap();
+        let keys_to_drain: Vec<Option<String>> = map
+            .keys()
+            .filter(|k| match k {
+                Some(pid) => self.hidden_panes.contains(pid) && self.keep_alive_panes.contains(pid),
+                None => false,
+            })
+            .cloned()
+            .collect();
+        for key in keys_to_drain {
+            if let Some(cbs) = map.remove(&key) {
+                for cb in cbs {
+                    cb.done(timestamp_ms);
+                }
+            }
+        }
+    }
+
+    pub fn has_hidden_keep_alive_panes(&self) -> bool {
+        self.hidden_panes
+            .iter()
+            .any(|pid| self.keep_alive_panes.contains(pid))
     }
 
     /// Mark pending wp_presentation_feedback objects as presented (after host swap).
@@ -821,13 +905,21 @@ impl LotusWaylandState {
         }
     }
 
-    fn take_frame_callbacks(surface: &WlSurface, pending: &Arc<Mutex<Vec<WlCallback>>>) {
+    fn take_frame_callbacks(
+        surface: &WlSurface,
+        surface_to_pane: &Arc<parking_lot::Mutex<HashMap<u32, String>>>,
+        pending: &Arc<Mutex<HashMap<Option<String>, Vec<WlCallback>>>>,
+    ) {
+        let sid = unique_surface_id(surface);
+        let pane_id = surface_to_pane.lock().get(&sid).cloned();
         with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let current = attrs.current();
             if !current.frame_callbacks.is_empty() {
-                let mut cbs = pending.lock().unwrap();
-                cbs.extend(std::mem::take(&mut current.frame_callbacks));
+                let mut map = pending.lock().unwrap();
+                map.entry(pane_id)
+                    .or_default()
+                    .extend(std::mem::take(&mut current.frame_callbacks));
             }
         });
     }
@@ -926,6 +1018,74 @@ impl LotusWaylandState {
         .flatten()
     }
 
+    pub fn set_pane_keep_alive(&mut self, pane_id: &str, keep_alive: bool) {
+        if keep_alive {
+            self.keep_alive_panes.insert(pane_id.to_string());
+        } else {
+            self.keep_alive_panes.remove(pane_id);
+        }
+    }
+
+    pub fn set_pane_virtual_seat(&mut self, pane_id: &str, enabled: bool) {
+        let _ = (pane_id, enabled);
+    }
+
+    pub fn send_pane_activity_heartbeat(&mut self, pane_id: &str, x: f64, y: f64) {
+        let Some(surface) = self.toplevel_surface_for_pane(pane_id) else {
+            return;
+        };
+        let Some(pointer) = self
+            .virtual_seats
+            .get(pane_id)
+            .and_then(|v| v.seat.get_pointer())
+            .or_else(|| {
+                if !self.host_game_mode {
+                    self.seat.get_pointer()
+                } else {
+                    None
+                }
+            })
+        else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        let origin = Point::from((0.0, 0.0));
+        if let Some(v) = self.virtual_seats.get_mut(pane_id) {
+            v.last_pointer_focus = Some(surface.clone());
+        } else {
+            self.last_pointer_focus = Some(surface.clone());
+        }
+        for (px, py) in [(x, y), (x + 1.0, y), (x, y)] {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            pointer.motion(
+                self,
+                Some((surface.clone(), origin)),
+                &smithay::input::pointer::MotionEvent {
+                    location: Point::from((px, py)),
+                    serial,
+                    time: now_ms,
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    fn set_focus_surface_for_pane(&mut self, pane_id: &str, surface: Option<WlSurface>) {
+        if let Some(vseat) = self.virtual_seats.get_mut(pane_id) {
+            vseat.focused_surface = surface.clone();
+            let seat = vseat.seat.clone();
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            let data_client = surface.as_ref().and_then(|s| s.client());
+            let dh = self.display_handle.clone();
+            set_data_device_focus(&dh, &seat, data_client);
+            if let Some(keyboard) = seat.get_keyboard() {
+                keyboard.set_focus(self, surface, serial);
+            }
+        } else {
+            self.set_focus_surface(surface);
+        }
+    }
+
     /// Keyboard (+ data-device) focus only.
     ///
     /// Must not move the pointer or rewrite `last_pointer_focus`. Teleporting to
@@ -947,7 +1107,7 @@ impl LotusWaylandState {
         let Some(surface) = self.toplevel_surface_for_pane(pane_id) else {
             return;
         };
-        self.set_focus_surface(Some(surface));
+        self.set_focus_surface_for_pane(pane_id, Some(surface));
     }
 
     pub fn clear_keyboard_focus(&mut self) {
@@ -976,6 +1136,34 @@ impl LotusWaylandState {
                 },
             );
             pointer.frame(self);
+        }
+        if !self.host_game_mode {
+            let vpointers: Vec<_> = self
+                .virtual_seats
+                .values_mut()
+                .filter_map(|v| {
+                    if v.last_pointer_focus.take().is_some() {
+                        v.seat.get_pointer()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for pointer in vpointers {
+                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                let location = pointer.current_location();
+                let now_ms = self.now_ms();
+                pointer.motion(
+                    self,
+                    None,
+                    &smithay::input::pointer::MotionEvent {
+                        location,
+                        serial,
+                        time: now_ms,
+                    },
+                );
+                pointer.frame(self);
+            }
         }
     }
 
@@ -1077,9 +1265,31 @@ impl LotusWaylandState {
         }
     }
 
+    pub fn unregister_pane(&mut self, pane_id: &str) {
+        self.clear_focus_if_pane(pane_id);
+        self.dismiss_popups_for_pane(pane_id, false);
+        self.keep_alive_panes.remove(pane_id);
+        self.pane_toplevel_stacks.remove(pane_id);
+        self.pane_registrations
+            .lock()
+            .retain(|p| p.pane_id != pane_id);
+        self.surface_to_pane
+            .lock()
+            .retain(|_, pid| pid.as_str() != pane_id);
+    }
+
     /// Map/unmap + Activated bits for a pane. Overlay panes stay deactivated while
     /// `host_game_mode` so Chromium/Discord keep emitting session-bus Notify.
+    /// Panes with `keep_alive_when_hidden` never receive `Suspended`, and panes
+    /// with an independent virtual seat retain `Activated` across hide/show.
     pub fn set_pane_visible(&mut self, pane_id: &str, visible: bool) {
+        if visible {
+            self.hidden_panes.remove(pane_id);
+        } else {
+            self.hidden_panes.insert(pane_id.to_string());
+        }
+        let keep_alive = self.keep_alive_panes.contains(pane_id);
+        let has_virtual_seat = self.virtual_seats.contains_key(pane_id);
         let is_primary = {
             let panes = self.pane_registrations.lock();
             panes
@@ -1088,12 +1298,16 @@ impl LotusWaylandState {
                 .map(|p| p.is_primary)
                 .unwrap_or(false)
         };
-        let allow_activated = visible && (is_primary || !self.host_game_mode);
+        let allow_activated = if has_virtual_seat {
+            true
+        } else {
+            visible && (is_primary || !self.host_game_mode)
+        };
         if let Some(stack) = self.pane_toplevel_stacks.get(pane_id) {
             for &top_id in stack {
                 if let Some(top) = self.toplevel_surfaces.get(&top_id) {
                     top.with_pending_state(|s| {
-                        if visible {
+                        if visible || keep_alive {
                             s.states.unset(xdg_toplevel::State::Suspended);
                         } else {
                             s.states.set(xdg_toplevel::State::Suspended);
@@ -1124,7 +1338,9 @@ impl LotusWaylandState {
         }
         if !visible {
             self.dismiss_popups_for_pane(pane_id, false);
-            self.clear_focus_if_pane(pane_id);
+            if !has_virtual_seat {
+                self.clear_focus_if_pane(pane_id);
+            }
         }
     }
 
@@ -1235,6 +1451,74 @@ impl LotusWaylandState {
             .unwrap_or(self.target_size)
     }
 
+    fn surface_buffer_dims(surface: &WlSurface) -> Option<(u32, u32)> {
+        with_renderer_surface_state(surface, |state| {
+            let wl_buf = state.buffer()?;
+            if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(wl_buf) {
+                Some((dmabuf.width().max(0) as u32, dmabuf.height().max(0) as u32))
+            } else {
+                smithay::wayland::shm::with_buffer_contents(wl_buf, |_ptr, _len, data| {
+                    (data.width.max(0) as u32, data.height.max(0) as u32)
+                })
+                .ok()
+            }
+        })
+        .flatten()
+    }
+
+    fn subsurface_offset_and_pane(&self, surface: &WlSurface) -> Option<(i32, i32, String)> {
+        let mut off_x = 0i32;
+        let mut off_y = 0i32;
+        let mut cur = surface.clone();
+        let mut depth = 0usize;
+        while let Some(parent) = get_parent(&cur) {
+            let loc = with_states(&cur, |states| {
+                let mut cached = states.cached_state.get::<SubsurfaceCachedState>();
+                let cur_loc = cached.current().location;
+                let pend_loc = cached.pending().location;
+                if cur_loc != (0, 0).into() {
+                    (cur_loc.x, cur_loc.y)
+                } else {
+                    (pend_loc.x, pend_loc.y)
+                }
+            });
+            off_x = off_x.saturating_add(loc.0);
+            off_y = off_y.saturating_add(loc.1);
+            cur = parent;
+            depth += 1;
+            if depth >= 32 {
+                break;
+            }
+        }
+        let root_id = unique_surface_id(&cur);
+        let (base_x, base_y) = if let Some(rec) = self.popup_records.get(&root_id) {
+            rec.render_origin()
+        } else {
+            (0, 0)
+        };
+        off_x = off_x.saturating_add(base_x);
+        off_y = off_y.saturating_add(base_y);
+
+        let pane_id = self
+            .surface_to_pane
+            .lock()
+            .get(&root_id)
+            .cloned()
+            .or_else(|| {
+                surface
+                    .client()
+                    .and_then(|c| c.get_data::<ClientState>().and_then(|cs| cs.pane_id.clone()))
+            })
+            .or_else(|| {
+                self.pane_registrations
+                    .lock()
+                    .iter()
+                    .find(|p| p.is_primary)
+                    .map(|p| p.pane_id.clone())
+            })?;
+        Some((off_x, off_y, pane_id))
+    }
+
     fn window_geometry_offset(surface: &WlSurface) -> (i32, i32) {
         with_states(surface, |states| {
             let mut cached = states.cached_state.get::<SurfaceCachedState>();
@@ -1267,6 +1551,38 @@ impl LotusWaylandState {
                 Some(region) => region.contains((local_x.floor() as i32, local_y.floor() as i32)),
             }
         })
+    }
+
+    fn clear_pointer_focus_if_matches(&mut self, surface_id: u32) {
+        if self
+            .last_pointer_focus
+            .as_ref()
+            .is_some_and(|s| unique_surface_id(s) == surface_id)
+        {
+            self.last_pointer_focus = None;
+        }
+        for v in self.virtual_seats.values_mut() {
+            if v.last_pointer_focus
+                .as_ref()
+                .is_some_and(|s| unique_surface_id(s) == surface_id)
+            {
+                v.last_pointer_focus = None;
+            }
+        }
+    }
+
+    fn subsurface_has_popup_ancestor(&self, surface: &WlSurface) -> bool {
+        let mut cur = surface.clone();
+        for _ in 0..32 {
+            let Some(parent) = get_parent(&cur) else {
+                return false;
+            };
+            if self.popup_records.contains_key(&unique_surface_id(&parent)) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
     }
 
     fn request_pane_redraw(&self, pane_id: &str) {
@@ -1319,6 +1635,45 @@ impl LotusWaylandState {
         self.known_surfaces.get(&sid).filter(|s| s.alive()).cloned()
     }
 
+    fn hit_test_subsurfaces(
+        &self,
+        pane_id: &str,
+        x: f64,
+        y: f64,
+        popup_children_only: bool,
+    ) -> Option<(WlSurface, Point<f64, Logical>, bool)> {
+        for &sid in self.subsurface_order.iter().rev() {
+            let Some(rec) = self.subsurface_records.get(&sid) else {
+                continue;
+            };
+            if rec.pane_id != pane_id
+                || !rec.mapped
+                || !rec.surface.alive()
+                || rec.width == 0
+                || rec.height == 0
+            {
+                continue;
+            }
+            if self.subsurface_has_popup_ancestor(&rec.surface) != popup_children_only {
+                continue;
+            }
+            let (rx, ry) = self
+                .subsurface_offset_and_pane(&rec.surface)
+                .map(|(sx, sy, _)| (sx, sy))
+                .unwrap_or((rec.x, rec.y));
+            let rw = rec.width as i32;
+            let rh = rec.height as i32;
+            if point_in_surface_rect(x, y, rx, ry, rw, rh) {
+                let fx = rx as f64;
+                let fy = ry as f64;
+                if Self::surface_accepts_pointer_at(&rec.surface, x - fx, y - fy) {
+                    return Some((rec.surface.clone(), Point::from((fx, fy)), true));
+                }
+            }
+        }
+        None
+    }
+
     /// Resolve `(target_surface, surface_origin, is_popup)` for pointer coordinates in `pane_id`.
     fn pointer_target_for_pane(
         &self,
@@ -1326,6 +1681,9 @@ impl LotusWaylandState {
         x: f64,
         y: f64,
     ) -> Option<(WlSurface, Point<f64, Logical>, bool)> {
+        if let Some(hit) = self.hit_test_subsurfaces(pane_id, x, y, true) {
+            return Some(hit);
+        }
         for &pid in self.popup_order.iter().rev() {
             let Some(rec) = self.popup_records.get(&pid) else {
                 continue;
@@ -1335,14 +1693,17 @@ impl LotusWaylandState {
             }
             let (rx, ry) = rec.render_origin();
             let (rw, rh) = rec.hit_size();
-            let fx = rx as f64;
-            let fy = ry as f64;
-            if x >= fx && x < fx + rw as f64 && y >= fy && y < fy + rh as f64 {
+            if point_in_surface_rect(x, y, rx, ry, rw, rh) {
+                let fx = rx as f64;
+                let fy = ry as f64;
                 let wl = rec.surface.wl_surface();
                 if Self::surface_accepts_pointer_at(wl, x - fx, y - fy) {
                     return Some((wl.clone(), Point::from((fx, fy)), true));
                 }
             }
+        }
+        if let Some(hit) = self.hit_test_subsurfaces(pane_id, x, y, false) {
+            return Some(hit);
         }
         self.toplevel_surface_for_pane(pane_id)
             .map(|surf| (surf, Point::from((0.0, 0.0)), false))
@@ -1374,6 +1735,7 @@ impl LotusWaylandState {
             return false;
         }
         let mut dismissed_any = false;
+        let mut dismissed_ids = Vec::new();
         for pid in to_dismiss {
             if let Some(rec) = self.popup_records.get_mut(&pid) {
                 if rec.surface.alive() {
@@ -1382,18 +1744,15 @@ impl LotusWaylandState {
                 rec.dismissed = true;
                 rec.mapped = false;
                 dismissed_any = true;
-                if self
-                    .last_pointer_focus
-                    .as_ref()
-                    .is_some_and(|s| unique_surface_id(s) == pid)
-                {
-                    self.last_pointer_focus = None;
-                }
+                dismissed_ids.push(pid);
                 let _ = self.event_sender.send(WaylandEvent::PopupUnmapped {
                     pane_id: pane_id.to_string(),
                     surface_id: pid,
                 });
             }
+        }
+        for pid in dismissed_ids {
+            self.clear_pointer_focus_if_matches(pid);
         }
         if dismissed_any {
             self.request_pane_redraw(pane_id);
@@ -1426,13 +1785,7 @@ impl LotusWaylandState {
         self.surface_to_pane.lock().remove(&surface_id);
         self.buffer_holds.remove(&surface_id);
         self.last_toplevel_configure.remove(&surface_id);
-        if self
-            .last_pointer_focus
-            .as_ref()
-            .is_some_and(|s| unique_surface_id(s) == surface_id)
-        {
-            self.last_pointer_focus = None;
-        }
+        self.clear_pointer_focus_if_matches(surface_id);
         let Some(rec) = self.popup_records.remove(&surface_id) else {
             return;
         };
@@ -1487,7 +1840,8 @@ impl LotusWaylandState {
             .pane_dock_info(pane_id)
             .map(|(_, primary, _)| primary)
             .unwrap_or(false);
-        let allow_activated = is_primary || !self.host_game_mode;
+        let allow_activated =
+            is_primary || !self.host_game_mode || self.virtual_seats.contains_key(pane_id);
         if let Some(top_ids) = self.pane_toplevel_stacks.get(pane_id).cloned() {
             for top_id in top_ids {
                 if let Some(top) = self.toplevel_surfaces.get(&top_id).cloned() {
@@ -1528,19 +1882,29 @@ impl LotusWaylandState {
         else {
             return;
         };
-        // Record before motion — cursor_image may fire during enter and must not
-        // call back into PointerHandle.
-        self.last_pointer_focus = Some(surface.clone());
+        let has_vseat = self.virtual_seats.contains_key(pane_id);
+        if let Some(v) = self.virtual_seats.get_mut(pane_id) {
+            v.last_pointer_focus = Some(surface.clone());
+        } else {
+            // Record before motion — cursor_image may fire during enter and must not
+            // call back into PointerHandle.
+            self.last_pointer_focus = Some(surface.clone());
+        }
         // Pointer focus only — keyboard focus is sticky (set on click / key route).
         // Hover must not steal seat keyboard focus from the click-focused surface.
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         let now_ms = self.now_ms();
         let location = Point::from((x, y));
-        let allow_constraints = self.host_game_mode && self.surface_is_primary(&surface);
+        let allow_constraints = !has_vseat && self.host_game_mode && self.surface_is_primary(&surface);
         if self.surface_is_primary(&surface) {
             self.last_primary_pointer_pos = Some(location);
         }
-        if let Some(pointer) = self.seat.get_pointer() {
+        let pointer = if let Some(v) = self.virtual_seats.get(pane_id) {
+            v.seat.get_pointer()
+        } else {
+            self.seat.get_pointer()
+        };
+        if let Some(pointer) = pointer {
             let focus = Some((surface.clone(), surface_origin));
             pointer.motion(
                 self,
@@ -1587,9 +1951,14 @@ impl LotusWaylandState {
         // Skip absolute re-motion only for a locked *primary* aim path. Discord /
         // Chromium always need fresh enter coords (stale 0,0 → CSD resize / dead clicks).
         // `last_emitted_pointer_lock` is a sticky game shoe and stays true in overlay.
+        let last_pf = self
+            .virtual_seats
+            .get(pane_id)
+            .map(|v| v.last_pointer_focus.as_ref())
+            .unwrap_or_else(|| self.last_pointer_focus.as_ref());
         let already_focused = target
             .as_ref()
-            .is_some_and(|(s, _, _)| self.last_pointer_focus.as_ref() == Some(s));
+            .is_some_and(|(s, _, _)| last_pf == Some(s));
         let is_primary = self
             .pane_registrations
             .lock()
@@ -1605,15 +1974,25 @@ impl LotusWaylandState {
         // so Chromium routes keys to its own active popup without blurring on close).
         if pressed {
             if let Some(surface) = self.toplevel_surface_for_pane(pane_id) {
-                let changed = self.focused_surface.as_ref() != Some(&surface);
+                let cur_focus = self
+                    .virtual_seats
+                    .get(pane_id)
+                    .map(|v| v.focused_surface.as_ref())
+                    .unwrap_or_else(|| self.focused_surface.as_ref());
+                let changed = cur_focus != Some(&surface);
                 if changed {
-                    self.set_focus_surface(Some(surface));
+                    self.set_focus_surface_for_pane(pane_id, Some(surface));
                 }
             }
         }
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         let now_ms = self.now_ms();
-        if let Some(pointer) = self.seat.get_pointer() {
+        let pointer = if let Some(v) = self.virtual_seats.get(pane_id) {
+            v.seat.get_pointer()
+        } else {
+            self.seat.get_pointer()
+        };
+        if let Some(pointer) = pointer {
             pointer.button(
                 self,
                 &smithay::input::pointer::ButtonEvent {
@@ -1642,14 +2021,24 @@ impl LotusWaylandState {
         v120_vertical: Option<i32>,
         wheel: bool,
     ) {
+        let last_pf = self
+            .virtual_seats
+            .get(pane_id)
+            .map(|v| v.last_pointer_focus.as_ref())
+            .unwrap_or_else(|| self.last_pointer_focus.as_ref());
         let already_focused = self
             .pointer_target_for_pane(pane_id, x, y)
-            .is_some_and(|(s, _, _)| self.last_pointer_focus.as_ref() == Some(&s));
+            .is_some_and(|(s, _, _)| last_pf == Some(&s));
         if !already_focused {
             self.dispatch_pointer_motion_to_pane(pane_id, x, y);
         }
         let now_ms = self.now_ms();
-        if let Some(pointer) = self.seat.get_pointer() {
+        let pointer = if let Some(v) = self.virtual_seats.get(pane_id) {
+            v.seat.get_pointer()
+        } else {
+            self.seat.get_pointer()
+        };
+        if let Some(pointer) = pointer {
             let source = if wheel {
                 smithay::backend::input::AxisSource::Wheel
             } else {
@@ -1687,13 +2076,23 @@ impl LotusWaylandState {
             self.dismiss_popups_for_pane(pane_id, true);
             return;
         }
-        if let Some(surface) = self.toplevel_surface_for_pane(pane_id) {
-            if self.focused_surface.as_ref() != Some(&surface) {
-                self.set_focus_surface(Some(surface));
+        let has_vseat = self.virtual_seats.contains_key(pane_id);
+        if !has_vseat {
+            if let Some(surface) = self.toplevel_surface_for_pane(pane_id) {
+                if self.focused_surface.as_ref() != Some(&surface) {
+                    self.set_focus_surface(Some(surface));
+                }
             }
         }
         if let Some((surface, surface_origin, _)) = target {
-            if let Some(touch) = self.seat.get_touch() {
+            self.active_touch_slots.insert(slot, pane_id.to_string());
+            let touch = if let Some(v) = self.virtual_seats.get(pane_id) {
+                self.dirty_virtual_touch_panes.insert(pane_id.to_string());
+                v.seat.get_touch()
+            } else {
+                self.seat.get_touch()
+            };
+            if let Some(touch) = touch {
                 let serial = smithay::utils::SERIAL_COUNTER.next_serial();
                 let time = if time_ms > 0 { time_ms } else { self.now_ms() };
                 touch.down(
@@ -1721,7 +2120,13 @@ impl LotusWaylandState {
         let focus = self
             .pointer_target_for_pane(pane_id, x, y)
             .map(|(s, o, _)| (s, o));
-        if let Some(touch) = self.seat.get_touch() {
+        let touch = if let Some(v) = self.virtual_seats.get(pane_id) {
+            self.dirty_virtual_touch_panes.insert(pane_id.to_string());
+            v.seat.get_touch()
+        } else {
+            self.seat.get_touch()
+        };
+        if let Some(touch) = touch {
             let time = if time_ms > 0 { time_ms } else { self.now_ms() };
             touch.motion(
                 self,
@@ -1736,7 +2141,18 @@ impl LotusWaylandState {
     }
 
     pub fn dispatch_touch_up(&mut self, slot: u32, time_ms: u32) {
-        if let Some(touch) = self.seat.get_touch() {
+        let pane_id = self.active_touch_slots.remove(&slot);
+        let touch = if let Some(ref pid) = pane_id {
+            if let Some(v) = self.virtual_seats.get(pid) {
+                self.dirty_virtual_touch_panes.insert(pid.clone());
+                v.seat.get_touch()
+            } else {
+                self.seat.get_touch()
+            }
+        } else {
+            self.seat.get_touch()
+        };
+        if let Some(touch) = touch {
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             let time = if time_ms > 0 { time_ms } else { self.now_ms() };
             touch.up(
@@ -1751,12 +2167,28 @@ impl LotusWaylandState {
     }
 
     pub fn dispatch_touch_frame(&mut self) {
+        let vpanes: Vec<String> = self.dirty_virtual_touch_panes.drain().collect();
+        for pid in vpanes {
+            if let Some(touch) = self.virtual_seats.get(&pid).and_then(|v| v.seat.get_touch()) {
+                touch.frame(self);
+            }
+        }
         if let Some(touch) = self.seat.get_touch() {
             touch.frame(self);
         }
     }
 
     pub fn dispatch_touch_cancel(&mut self) {
+        self.active_touch_slots.clear();
+        self.dirty_virtual_touch_panes.clear();
+        let v_touches: Vec<_> = self
+            .virtual_seats
+            .values()
+            .filter_map(|v| v.seat.get_touch())
+            .collect();
+        for touch in v_touches {
+            touch.cancel(self);
+        }
         if let Some(touch) = self.seat.get_touch() {
             touch.cancel(self);
         }
@@ -1766,14 +2198,21 @@ impl LotusWaylandState {
         let Some(surface) = self.toplevel_surface_for_pane(pane_id) else {
             return;
         };
-        let focus_changed = self
-            .focused_surface
-            .as_ref()
-            .map(|s| s != &surface)
-            .unwrap_or(true);
-        self.focused_surface = Some(surface.clone());
+        let (focus_changed, keyboard) = if let Some(v) = self.virtual_seats.get_mut(pane_id) {
+            let changed = v.focused_surface.as_ref().map(|s| s != &surface).unwrap_or(true);
+            v.focused_surface = Some(surface.clone());
+            (changed, v.seat.get_keyboard())
+        } else {
+            let changed = self
+                .focused_surface
+                .as_ref()
+                .map(|s| s != &surface)
+                .unwrap_or(true);
+            self.focused_surface = Some(surface.clone());
+            (changed, self.seat.get_keyboard())
+        };
         let now_ms = self.now_ms();
-        if let Some(keyboard) = self.seat.get_keyboard() {
+        if let Some(keyboard) = keyboard {
             // Only (re)enter when the focused surface changes — per-key set_focus
             // churns enter/leave for Electron and feels like delayed/duped typing.
             if focus_changed {
@@ -1807,13 +2246,20 @@ impl LotusWaylandState {
         let Some(surface) = self.toplevel_surface_for_pane(pane_id) else {
             return;
         };
-        let focus_changed = self
-            .focused_surface
-            .as_ref()
-            .map(|s| s != &surface)
-            .unwrap_or(true);
-        self.focused_surface = Some(surface.clone());
-        let Some(mut keyboard) = self.seat.get_keyboard() else {
+        let (focus_changed, keyboard_opt) = if let Some(v) = self.virtual_seats.get_mut(pane_id) {
+            let changed = v.focused_surface.as_ref().map(|s| s != &surface).unwrap_or(true);
+            v.focused_surface = Some(surface.clone());
+            (changed, v.seat.get_keyboard())
+        } else {
+            let changed = self
+                .focused_surface
+                .as_ref()
+                .map(|s| s != &surface)
+                .unwrap_or(true);
+            self.focused_surface = Some(surface.clone());
+            (changed, self.seat.get_keyboard())
+        };
+        let Some(mut keyboard) = keyboard_opt else {
             return;
         };
         if focus_changed {
@@ -1947,6 +2393,11 @@ impl CompositorHandler for LotusWaylandState {
         let role = smithay::wayland::compositor::get_role(surface);
         let is_cursor = role == Some(CURSOR_IMAGE_ROLE);
         let is_popup = self.popup_records.contains_key(&surface_id) || role == Some("xdg_popup");
+        let is_subsurface = !is_cursor
+            && !is_popup
+            && (role == Some(SUBSURFACE_ROLE)
+                || self.subsurface_records.contains_key(&surface_id)
+                || get_parent(surface).is_some());
 
         // Cursor bitmap updates — Wine/Xwayland often hides via NULL/transparent buffer
         // commit and restores by attaching a real buffer + commit *without* set_cursor.
@@ -1960,13 +2411,13 @@ impl CompositorHandler for LotusWaylandState {
         // buffer. Importing it as the pane frame stretches the cursor image to
         // the window for 1–2 frames — the screen-tall flash when the pointer
         // enters Ghostty off a resize grip.
-        if !is_active_cursor && !is_popup && Self::is_unroled_pointer_buffer(surface) {
-            Self::take_frame_callbacks(surface, &self.pending_frame_callbacks);
+        if !is_active_cursor && !is_popup && !is_subsurface && Self::is_unroled_pointer_buffer(surface) {
+            Self::take_frame_callbacks(surface, &self.surface_to_pane, &self.pending_frame_callbacks);
             return;
         }
 
         if is_active_cursor {
-            Self::take_frame_callbacks(surface, &self.pending_frame_callbacks);
+            Self::take_frame_callbacks(surface, &self.surface_to_pane, &self.pending_frame_callbacks);
             self.current_cursor_surface = Some(surface.clone());
             match Self::cursor_from_surface(surface) {
                 Some(cursor) => self.emit_cursor(cursor),
@@ -1981,32 +2432,15 @@ impl CompositorHandler for LotusWaylandState {
         }
 
         if is_popup {
-            let popup_buf_dims = with_renderer_surface_state(surface, |state| {
-                let wl_buf = state.buffer()?;
-                if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(wl_buf) {
-                    Some((dmabuf.width().max(0) as u32, dmabuf.height().max(0) as u32))
-                } else {
-                    smithay::wayland::shm::with_buffer_contents(wl_buf, |_ptr, _len, data| {
-                        (data.width.max(0) as u32, data.height.max(0) as u32)
-                    })
-                    .ok()
-                }
-            })
-            .flatten();
+            let popup_buf_dims = Self::surface_buffer_dims(surface);
 
             if popup_buf_dims.is_none() {
-                Self::take_frame_callbacks(surface, &self.pending_frame_callbacks);
+                Self::take_frame_callbacks(surface, &self.surface_to_pane, &self.pending_frame_callbacks);
                 let pane_id = self.popup_records.get_mut(&surface_id).map(|rec| {
                     rec.mapped = false;
                     rec.pane_id.clone()
                 });
-                if self
-                    .last_pointer_focus
-                    .as_ref()
-                    .is_some_and(|s| unique_surface_id(s) == surface_id)
-                {
-                    self.last_pointer_focus = None;
-                }
+                self.clear_pointer_focus_if_matches(surface_id);
                 if let Some(pane_id) = pane_id {
                     let _ = self.event_sender.send(WaylandEvent::PopupUnmapped {
                         pane_id: pane_id.clone(),
@@ -2046,7 +2480,7 @@ impl CompositorHandler for LotusWaylandState {
                 }
             }
             if dismissed_popup {
-                Self::take_frame_callbacks(surface, &self.pending_frame_callbacks);
+                Self::take_frame_callbacks(surface, &self.surface_to_pane, &self.pending_frame_callbacks);
                 return;
             }
             if let Some((pane_id, rx, ry, width, height)) = config_update {
@@ -2061,8 +2495,99 @@ impl CompositorHandler for LotusWaylandState {
             }
         }
 
-        // Dynamic surface-to-pane mapping if not yet registered and not a cursor
-        if !is_cursor && !is_popup {
+        if is_subsurface {
+            let sub_buf_dims = Self::surface_buffer_dims(surface);
+            if sub_buf_dims.is_none() {
+                Self::take_frame_callbacks(surface, &self.surface_to_pane, &self.pending_frame_callbacks);
+                let pane_id = self.subsurface_records.get_mut(&surface_id).map(|rec| {
+                    rec.mapped = false;
+                    rec.pane_id.clone()
+                });
+                self.clear_pointer_focus_if_matches(surface_id);
+                if let Some(pane_id) = pane_id {
+                    let _ = self.event_sender.send(WaylandEvent::PopupUnmapped {
+                        pane_id: pane_id.clone(),
+                        surface_id,
+                    });
+                    self.request_pane_redraw(&pane_id);
+                }
+                return;
+            }
+            if let (Some((bw, bh)), Some((sx, sy, pane_id))) =
+                (sub_buf_dims, self.subsurface_offset_and_pane(surface))
+            {
+                let changed = self
+                    .subsurface_records
+                    .get(&surface_id)
+                    .map(|prev| {
+                        !prev.mapped
+                            || (prev.x, prev.y, prev.width, prev.height) != (sx, sy, bw, bh)
+                    })
+                    .unwrap_or(true);
+                self.subsurface_records.insert(
+                    surface_id,
+                    SubsurfaceRecord {
+                        surface: surface.clone(),
+                        pane_id: pane_id.clone(),
+                        x: sx,
+                        y: sy,
+                        width: bw,
+                        height: bh,
+                        mapped: true,
+                    },
+                );
+                if !self.subsurface_order.contains(&surface_id) {
+                    self.subsurface_order.push(surface_id);
+                }
+                self.surface_to_pane.lock().insert(surface_id, pane_id.clone());
+                if changed {
+                    let _ = self.event_sender.send(WaylandEvent::PopupConfigured {
+                        pane_id,
+                        surface_id,
+                        x: sx,
+                        y: sy,
+                        width: bw,
+                        height: bh,
+                    });
+                }
+            }
+        } else if !is_cursor && !self.subsurface_records.is_empty() {
+            // Double-buffered wl_subsurface.set_position takes effect on parent commit.
+            let updates: Vec<(u32, i32, i32, u32, u32, String)> = self
+                .subsurface_order
+                .iter()
+                .filter_map(|&sid| {
+                    let rec = self.subsurface_records.get(&sid)?;
+                    if !rec.mapped {
+                        return None;
+                    }
+                    let (sx, sy, pane_id) = self.subsurface_offset_and_pane(&rec.surface)?;
+                    if (sx, sy) != (rec.x, rec.y) || pane_id != rec.pane_id {
+                        Some((sid, sx, sy, rec.width, rec.height, pane_id))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (sid, sx, sy, w, h, pane_id) in updates {
+                if let Some(rec) = self.subsurface_records.get_mut(&sid) {
+                    rec.x = sx;
+                    rec.y = sy;
+                    rec.pane_id = pane_id.clone();
+                }
+                let _ = self.event_sender.send(WaylandEvent::PopupConfigured {
+                    pane_id,
+                    surface_id: sid,
+                    x: sx,
+                    y: sy,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+
+        // Dynamic surface-to-pane mapping if not yet registered and not a cursor/popup/subsurface
+        if !is_cursor && !is_popup && !is_subsurface {
             let mut s2p = self.surface_to_pane.lock();
             if !s2p.contains_key(&surface_id) {
                 // Check if surface is a subsurface of an existing parent
@@ -2107,15 +2632,26 @@ impl CompositorHandler for LotusWaylandState {
             }
         }
 
-        if !is_cursor
-            && !is_popup
-            && self.focused_surface.is_none()
-            && (self.host_game_mode || !self.surface_is_primary(surface))
-        {
-            self.set_focus_surface(Some(surface.clone()));
+        if !is_cursor && !is_popup && !is_subsurface {
+            let pane_for_focus = self.surface_to_pane.lock().get(&surface_id).cloned();
+            if let Some(ref pid) = pane_for_focus {
+                if let Some(vseat) = self.virtual_seats.get(pid) {
+                    if vseat.focused_surface.is_none() {
+                        self.set_focus_surface_for_pane(pid, Some(surface.clone()));
+                    }
+                } else if self.focused_surface.is_none()
+                    && (self.host_game_mode || !self.surface_is_primary(surface))
+                {
+                    self.set_focus_surface(Some(surface.clone()));
+                }
+            } else if self.focused_surface.is_none()
+                && (self.host_game_mode || !self.surface_is_primary(surface))
+            {
+                self.set_focus_surface(Some(surface.clone()));
+            }
         }
 
-        if !is_cursor && !is_popup {
+        if !is_cursor && !is_popup && !is_subsurface {
             let win_geom = Self::window_geometry_rect(surface);
             if self.last_surface_geometry.get(&surface_id).copied().flatten() != win_geom
                 || !self.last_surface_geometry.contains_key(&surface_id)
@@ -2159,6 +2695,7 @@ impl CompositorHandler for LotusWaylandState {
             }
         }
 
+        let commit_pane_id = self.surface_to_pane.lock().get(&surface_id).cloned();
         let mut new_presentation_feedbacks = Vec::new();
         with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
@@ -2166,8 +2703,10 @@ impl CompositorHandler for LotusWaylandState {
 
             // Collect any pending frame callbacks requested by the client
             if !current.frame_callbacks.is_empty() {
-                let mut cbs = self.pending_frame_callbacks.lock().unwrap();
-                cbs.extend(std::mem::take(&mut current.frame_callbacks));
+                let mut map = self.pending_frame_callbacks.lock().unwrap();
+                map.entry(commit_pane_id.clone())
+                    .or_default()
+                    .extend(std::mem::take(&mut current.frame_callbacks));
             }
 
             // Drain wp_presentation_feedback — presented only after host eglSwapBuffers.
@@ -2325,17 +2864,25 @@ impl CompositorHandler for LotusWaylandState {
             self.cleanup_popup(surface_id);
             return;
         }
+        self.subsurface_order.retain(|&id| id != surface_id);
+        if let Some(rec) = self.subsurface_records.remove(&surface_id) {
+            self.known_surfaces.remove(&surface_id);
+            self.surface_to_pane.lock().remove(&surface_id);
+            self.buffer_holds.remove(&surface_id);
+            self.last_surface_geometry.remove(&surface_id);
+            self.clear_pointer_focus_if_matches(surface_id);
+            let _ = self.event_sender.send(WaylandEvent::PopupDestroyed {
+                pane_id: rec.pane_id.clone(),
+                surface_id,
+            });
+            self.request_pane_redraw(&rec.pane_id);
+            return;
+        }
         self.known_surfaces.remove(&surface_id);
         self.surface_to_pane.lock().remove(&surface_id);
         self.buffer_holds.remove(&surface_id);
         self.last_toplevel_configure.remove(&surface_id);
-        if self
-            .last_pointer_focus
-            .as_ref()
-            .is_some_and(|s| unique_surface_id(s) == surface_id)
-        {
-            self.last_pointer_focus = None;
-        }
+        self.clear_pointer_focus_if_matches(surface_id);
         if self
             .focused_surface
             .as_ref()
@@ -2365,9 +2912,11 @@ impl XdgShellHandler for LotusWaylandState {
 
         // 1. Determine owning pane:
         // First priority: dedicated connection pane tag (ClientState.pane_id)
+        // Second priority: explicit match_app_id
         let client_pane_id = surface.wl_surface().client().and_then(|c| {
             c.get_data::<ClientState>().and_then(|cs| cs.pane_id.clone())
         });
+        let (_init_title, init_app_id) = get_toplevel_title_and_app_id(&surface);
 
         let mut assigned_size = self.target_size;
         let mut owning_pane_id: Option<String> = None;
@@ -2379,6 +2928,15 @@ impl XdgShellHandler for LotusWaylandState {
 
             let matched_pos = if let Some(ref target_pid) = client_pane_id {
                 panes.iter().position(|p| &p.pane_id == target_pid)
+            } else if !init_app_id.is_empty() {
+                panes
+                    .iter()
+                    .position(|p| {
+                        p.match_app_id
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case(&init_app_id))
+                    })
+                    .or_else(|| panes.iter().position(|p| p.is_primary))
             } else {
                 panes.iter().position(|p| p.is_primary)
             };
@@ -2425,7 +2983,12 @@ impl XdgShellHandler for LotusWaylandState {
         });
         let grant_activated = match is_primary_owner {
             Some(true) => true,
-            Some(false) => !self.host_game_mode,
+            Some(false) => {
+                !self.host_game_mode
+                    || owning_pane_id
+                        .as_deref()
+                        .is_some_and(|pid| self.virtual_seats.contains_key(pid))
+            }
             None => !self.host_game_mode,
         };
         let configure_size = owning_pane_id
@@ -2456,7 +3019,11 @@ impl XdgShellHandler for LotusWaylandState {
         }
 
         if grant_activated {
-            self.set_focus_surface(Some(surface.wl_surface().clone()));
+            if let Some(ref pid) = owning_pane_id {
+                self.set_focus_surface_for_pane(pid, Some(surface.wl_surface().clone()));
+            } else {
+                self.set_focus_surface(Some(surface.wl_surface().clone()));
+            }
         }
         self.toplevels.push(surface.clone());
         self.toplevel = Some(surface.clone());
@@ -2567,6 +3134,64 @@ impl XdgShellHandler for LotusWaylandState {
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        let surface_id = unique_surface_id(surface.wl_surface());
+        let (_title, app_id) = get_toplevel_title_and_app_id(&surface);
+        if !app_id.is_empty() {
+            let client_pane_id = surface.wl_surface().client().and_then(|c| {
+                c.get_data::<ClientState>().and_then(|cs| cs.pane_id.clone())
+            });
+            if client_pane_id.is_none() {
+                let target_pane = {
+                    let panes = self.pane_registrations.lock();
+                    panes.iter().find_map(|p| {
+                        p.match_app_id
+                            .as_deref()
+                            .filter(|m| m.eq_ignore_ascii_case(&app_id))
+                            .map(|_| (p.pane_id.clone(), p.target_size))
+                    })
+                };
+                if let Some((target_pid, target_size)) = target_pane {
+                    let prev_pid = self.surface_to_pane.lock().get(&surface_id).cloned();
+                    if prev_pid.as_deref() != Some(target_pid.as_str()) {
+                        if let Some(ref old_pid) = prev_pid {
+                            if let Some(stack) = self.pane_toplevel_stacks.get_mut(old_pid) {
+                                stack.retain(|&id| id != surface_id);
+                            }
+                        }
+                        {
+                            let mut panes = self.pane_registrations.lock();
+                            if let Some(old_pid) = prev_pid.as_deref() {
+                                if let Some(old_pane) = panes.iter_mut().find(|p| p.pane_id == old_pid) {
+                                    if old_pane.surface_id.load(Ordering::SeqCst) == surface_id {
+                                        old_pane.surface_id.store(u32::MAX, Ordering::SeqCst);
+                                    }
+                                    if old_pane.active_surface_id.load(Ordering::SeqCst) == surface_id {
+                                        old_pane.active_surface_id.store(u32::MAX, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                            if let Some(new_pane) = panes.iter_mut().find(|p| p.pane_id == target_pid) {
+                                new_pane.surface_id.store(surface_id, Ordering::SeqCst);
+                                new_pane.active_surface_id.store(surface_id, Ordering::SeqCst);
+                            }
+                        }
+                        self.surface_to_pane.lock().insert(surface_id, target_pid.clone());
+                        self.pane_toplevel_stacks.entry(target_pid.clone()).or_default().push(surface_id);
+                        let cfg = self.configure_size_for_toplevel(&target_pid, surface.wl_surface(), target_size);
+                        let grant_activated = !self.host_game_mode || self.virtual_seats.contains_key(&target_pid);
+                        self.last_toplevel_configure.insert(surface_id, cfg);
+                        surface.with_pending_state(|s| {
+                            Self::set_docked_toplevel_states(s, cfg, grant_activated);
+                        });
+                        surface.send_configure();
+                        if grant_activated {
+                            self.set_focus_surface_for_pane(&target_pid, Some(surface.wl_surface().clone()));
+                        }
+                        info!("[lotus-nest] matched toplevel {} (app_id='{}') to pane '{}'", surface_id, app_id, target_pid);
+                    }
+                }
+            }
+        }
         self.title_changed(surface);
     }
 
@@ -2587,6 +3212,23 @@ impl XdgShellHandler for LotusWaylandState {
         _edges: xdg_toplevel::ResizeEdge,
     ) {
         // Atrium owns dock geometry — ignore Chromium CSD resize grabs.
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+        // Keep the docked/PiP pane size; just toggle State::Fullscreen so
+        // video fullscreen (YouTube, Firefox --kiosk) stays active across
+        // Overlay <-> Game Mode transitions.
+        surface.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Fullscreen);
+        });
+        surface.send_configure();
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Fullscreen);
+        });
+        surface.send_configure();
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -3290,5 +3932,142 @@ mod tests {
 
         // Terminal / unconstrained client -> unchanged
         assert_eq!(aspect_matched_configure_size((1878, 469), (0, 0)), (1878, 469));
+    }
+
+    #[test]
+    fn match_app_id_selects_case_insensitive_registration() {
+        let panes = vec![
+            ("game".to_string(), true, None),
+            ("yt".to_string(), false, Some("atrium-yt".to_string())),
+        ];
+        let find_match = |app_id: &str| {
+            panes
+                .iter()
+                .position(|(_, _, m)| m.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(app_id)))
+                .or_else(|| panes.iter().position(|(_, primary, _)| *primary))
+        };
+        assert_eq!(find_match("ATRIUM-YT"), Some(1));
+        assert_eq!(find_match("atrium-yt"), Some(1));
+        assert_eq!(find_match("other-app"), Some(0));
+    }
+
+    #[test]
+    fn keep_alive_partition_tracks_hidden_keep_alive_panes() {
+        let mut hidden: HashSet<String> = HashSet::new();
+        let mut keep_alive: HashSet<String> = HashSet::new();
+        keep_alive.insert("yt".to_string());
+        hidden.insert("yt".to_string());
+        hidden.insert("chat".to_string());
+
+        let is_visible_drain = |pid: &str| !hidden.contains(pid);
+        let is_keep_alive_drain = |pid: &str| hidden.contains(pid) && keep_alive.contains(pid);
+
+        assert!(!is_visible_drain("yt"));
+        assert!(!is_visible_drain("chat"));
+        assert!(is_visible_drain("game"));
+        assert!(is_keep_alive_drain("yt"));
+        assert!(!is_keep_alive_drain("chat"));
+        assert!(!is_keep_alive_drain("game"));
+    }
+
+    #[test]
+    fn point_in_surface_rect_checks_bounds_strictly() {
+        assert!(point_in_surface_rect(10.0, 20.0, 10, 20, 100, 50));
+        assert!(point_in_surface_rect(109.9, 69.9, 10, 20, 100, 50));
+        assert!(!point_in_surface_rect(110.0, 20.0, 10, 20, 100, 50));
+        assert!(!point_in_surface_rect(10.0, 70.0, 10, 20, 100, 50));
+        assert!(!point_in_surface_rect(9.9, 20.0, 10, 20, 100, 50));
+        assert!(!point_in_surface_rect(10.0, 20.0, 10, 20, 0, 50));
+        assert!(!point_in_surface_rect(10.0, 20.0, 10, 20, 100, -1));
+    }
+
+    #[test]
+    fn subsurface_and_popup_stacking_selects_expected_layer() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum TargetKind {
+            PopupSubsurface(&'static str),
+            Popup(&'static str),
+            ToplevelSubsurface(&'static str),
+            Toplevel,
+        }
+
+        struct Layer {
+            id: &'static str,
+            rect: (i32, i32, i32, i32),
+            accepts_input: bool,
+            is_popup: bool,
+            has_popup_ancestor: bool,
+        }
+
+        let pick_target = |layers: &[Layer], x: f64, y: f64| -> TargetKind {
+            for layer in layers.iter().rev() {
+                if !layer.is_popup
+                    && layer.has_popup_ancestor
+                    && point_in_surface_rect(x, y, layer.rect.0, layer.rect.1, layer.rect.2, layer.rect.3)
+                    && layer.accepts_input
+                {
+                    return TargetKind::PopupSubsurface(layer.id);
+                }
+            }
+            for layer in layers.iter().rev() {
+                if layer.is_popup
+                    && point_in_surface_rect(x, y, layer.rect.0, layer.rect.1, layer.rect.2, layer.rect.3)
+                    && layer.accepts_input
+                {
+                    return TargetKind::Popup(layer.id);
+                }
+            }
+            for layer in layers.iter().rev() {
+                if !layer.is_popup
+                    && !layer.has_popup_ancestor
+                    && point_in_surface_rect(x, y, layer.rect.0, layer.rect.1, layer.rect.2, layer.rect.3)
+                    && layer.accepts_input
+                {
+                    return TargetKind::ToplevelSubsurface(layer.id);
+                }
+            }
+            TargetKind::Toplevel
+        };
+
+        let layers = vec![
+            Layer {
+                id: "permission_bubble",
+                rect: (20, 20, 320, 140),
+                accepts_input: true,
+                is_popup: false,
+                has_popup_ancestor: false,
+            },
+            Layer {
+                id: "tooltip",
+                rect: (20, 20, 120, 30),
+                accepts_input: false,
+                is_popup: false,
+                has_popup_ancestor: false,
+            },
+            Layer {
+                id: "context_menu",
+                rect: (250, 50, 180, 200),
+                accepts_input: true,
+                is_popup: true,
+                has_popup_ancestor: false,
+            },
+            Layer {
+                id: "menu_video_subsurface",
+                rect: (260, 60, 100, 40),
+                accepts_input: true,
+                is_popup: false,
+                has_popup_ancestor: true,
+            },
+        ];
+
+        // Interactive permission bubble wins over toplevel; click-through tooltip on top is transparent.
+        assert_eq!(pick_target(&layers, 30.0, 30.0), TargetKind::ToplevelSubsurface("permission_bubble"));
+        assert_eq!(pick_target(&layers, 180.0, 100.0), TargetKind::ToplevelSubsurface("permission_bubble"));
+        // Overlapping xdg_popup wins over toplevel subsurface.
+        assert_eq!(pick_target(&layers, 280.0, 120.0), TargetKind::Popup("context_menu"));
+        // Subsurface parented to popup wins over popup itself.
+        assert_eq!(pick_target(&layers, 280.0, 70.0), TargetKind::PopupSubsurface("menu_video_subsurface"));
+        // Outside all popups/subsurfaces falls through to toplevel.
+        assert_eq!(pick_target(&layers, 600.0, 400.0), TargetKind::Toplevel);
     }
 }

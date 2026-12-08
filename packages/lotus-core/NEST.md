@@ -56,7 +56,7 @@ Pressed matches emit renderer IPC `nest:hotkey` `{ id }`. Matching Released for 
 | `nest:game-mode` | `{ game_mode: boolean }` |
 | `nest:fullscreen` | `{ fullscreen: boolean }` |
 
-Product apps (e.g. atrium) forward these to Node and own UX. Atrium lives under `lib/atrium/`, `bin/atrium`, and `test_apps/atrium_hud_app/` — it is a consumer, not part of the nest engine contract.
+Product apps (e.g. atrium) forward these to Node and own UX — they are consumers, not part of the nest engine contract.
 
 ## Atrium (reference consumer)
 

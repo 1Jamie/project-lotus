@@ -43,6 +43,8 @@ pub enum WaylandCommand {
     SetOutputRefresh { millihertz: u32 },
     ResizePane { pane_id: String, width: u32, height: u32 },
     SetPaneVisible { pane_id: String, visible: bool },
+    SetPaneKeepAlive { pane_id: String, keep_alive: bool },
+    SendPaneActivityHeartbeat { pane_id: String, x: f64, y: f64 },
     KeyboardKey { keycode: u32, pressed: bool },
     PointerMotion { x: f64, y: f64 },
     PointerMotionForPane { pane_id: String, x: f64, y: f64 },
@@ -124,6 +126,7 @@ pub enum WaylandCommand {
     /// Dismiss grabbed popups on all panes except `keep_pane_id`.
     DismissPopupsExcept { keep_pane_id: Option<String> },
     AddPaneListener { pane_id: String, socket: ListeningSocket },
+    UnregisterPane { pane_id: String },
     Shutdown,
 }
 
@@ -143,6 +146,7 @@ pub struct PaneRegistration {
     pub surface_id: Arc<AtomicU32>,
     pub active_surface_id: Arc<AtomicU32>,
     pub shm_texture: Arc<ParkingMutex<Option<glow::Texture>>>,
+    pub match_app_id: Option<String>,
 }
 
 /// Live texture slot for an `xdg_popup` layered above its owning pane.
@@ -250,6 +254,18 @@ impl Default for ExternalSurfaceSlot {
             window_geometry: None,
             popups: Vec::new(),
         }
+    }
+}
+
+/// Guard non-primary pane frame presentation so auxiliary surfaces (tooltips,
+/// unattached overlays, helper windows) cannot overwrite the active toplevel texture.
+pub(crate) fn should_apply_non_primary_frame(active_sid: &AtomicU32, surface_id: u32) -> bool {
+    let active = active_sid.load(Ordering::SeqCst);
+    if active == u32::MAX {
+        active_sid.store(surface_id, Ordering::SeqCst);
+        true
+    } else {
+        active == surface_id
     }
 }
 
@@ -860,6 +876,10 @@ impl LotusWaylandServer {
             .expect("Failed to create calloop EventLoop");
 
         let loop_handle = event_loop.handle();
+        let mut pane_listener_tokens: std::collections::HashMap<
+            String,
+            smithay::reexports::calloop::RegistrationToken,
+        > = std::collections::HashMap::new();
 
         // Wake epoll immediately when the host queues a WaylandCommand.
         loop_handle
@@ -964,6 +984,7 @@ impl LotusWaylandServer {
         // watchdog (below) covers gamescope suppressing exposes so Xwayland does
         // not deadlock waiting forever for wl_callback.done.
         let mut last_host_frame_done = std::time::Instant::now();
+        let mut last_keep_alive_frame_done = std::time::Instant::now();
         let mut wl_carry = input_pipe::WlFixedCarry::new();
         let mut pending_frame_done_at_ns: Option<u64> = None;
 
@@ -1066,6 +1087,12 @@ impl LotusWaylandServer {
                     WaylandCommand::SetPaneVisible { pane_id, visible } => {
                         state.set_pane_visible(&pane_id, visible);
                     }
+                    WaylandCommand::SetPaneKeepAlive { pane_id, keep_alive } => {
+                        state.set_pane_keep_alive(&pane_id, keep_alive);
+                    }
+                    WaylandCommand::SendPaneActivityHeartbeat { pane_id, x, y } => {
+                        state.send_pane_activity_heartbeat(&pane_id, x, y);
+                    }
                     WaylandCommand::SetHostGameMode { enabled } => {
                         if !enabled {
                             wl_carry.reset();
@@ -1086,8 +1113,11 @@ impl LotusWaylandServer {
                             (primary, overlays)
                         };
                         if enabled {
-                            // Deactivate overlays so Discord emits session-bus Notify.
-                            state.dispatch_touch_cancel();
+                            // Deactivate overlays without virtual seats so Discord emits session-bus Notify.
+                            // Panes with an independent virtual wl_seat retain foreground/focus state.
+                            if let Some(touch) = state.seat.get_touch() {
+                                touch.cancel(&mut state);
+                            }
                             for id in &overlay_ids {
                                 state.set_pane_activated(id, false);
                             }
@@ -1100,7 +1130,9 @@ impl LotusWaylandServer {
                             // Leaving game mode: clear Suspended so Chromium can paint again,
                             // and honestly unfocus/deactivate the primary game pane.
                             for id in &overlay_ids {
-                                state.unsuspend_pane(id);
+                                if !state.keep_alive_panes.contains(id) {
+                                    state.unsuspend_pane(id);
+                                }
                             }
                             state.deactivate_primary_pointer_constraints();
                             state.clear_pointer_focus();
@@ -1112,6 +1144,9 @@ impl LotusWaylandServer {
                         }
                     }
                     WaylandCommand::AddPaneListener { pane_id, socket } => {
+                        if let Some(old_tok) = pane_listener_tokens.remove(&pane_id) {
+                            loop_handle.remove(old_tok);
+                        }
                         let raw_fd = socket.as_raw_fd();
                         let socket_source = Generic::new(
                             unsafe { smithay::reexports::calloop::generic::FdWrapper::new(raw_fd) },
@@ -1119,7 +1154,7 @@ impl LotusWaylandServer {
                             Mode::Level,
                         );
                         let pane_id_clone = pane_id.clone();
-                        let _ = loop_handle.insert_source(socket_source, move |_event, _fd, state| {
+                        if let Ok(tok) = loop_handle.insert_source(socket_source, move |_event, _fd, state| {
                             if let Ok(Some(stream)) = socket.accept() {
                                 debug!("[lotus-nest] accepted client on dedicated socket for pane '{}'", pane_id_clone);
                                 let _ = state.display_handle.insert_client(
@@ -1132,7 +1167,15 @@ impl LotusWaylandServer {
                                 let _ = state.event_sender.send(WaylandEvent::ClientConnected);
                             }
                             Ok(smithay::reexports::calloop::PostAction::Continue)
-                        });
+                        }) {
+                            pane_listener_tokens.insert(pane_id, tok);
+                        }
+                    }
+                    WaylandCommand::UnregisterPane { pane_id } => {
+                        if let Some(tok) = pane_listener_tokens.remove(&pane_id) {
+                            loop_handle.remove(tok);
+                        }
+                        state.unregister_pane(&pane_id);
                     }
                     WaylandCommand::KeyboardKey { keycode, pressed } => {
                         drain_atomic_relative(&mut state, &relative_acc, &mut wl_carry, false);
@@ -1438,6 +1481,7 @@ impl LotusWaylandServer {
             if let Err(e) = dispatch_res {
                 error!("[lotus-nest] event loop dispatch error: {:?}", e);
             }
+            let _ = display.flush_clients();
 
             // Release JIT FrameDone as soon as its deadline lands, flushing input + callback in one write.
             if let Some(release_at_ns) = pending_frame_done_at_ns {
@@ -1470,6 +1514,16 @@ impl LotusWaylandServer {
                 // rewrite the image a spare present then samples.
                 state.previous_dmabuf = None;
                 let _ = display.flush_clients();
+            }
+
+            // Low-cadence (4 Hz / 250ms) wl_surface.frame callbacks for hidden keep-alive
+            // panes so media pipelines & visibilitychange stay active without full-rate blit.
+            if state.has_hidden_keep_alive_panes()
+                && last_keep_alive_frame_done.elapsed() >= Duration::from_millis(250)
+            {
+                state.send_keep_alive_frame_callbacks(monotonic_ms());
+                let _ = display.flush_clients();
+                last_keep_alive_frame_done = std::time::Instant::now();
             }
 
             if exit_tracker.should_exit_after_grace(
@@ -1532,12 +1586,19 @@ impl LotusWaylandServer {
         dock_physical: (u32, u32),
         slot: Arc<ParkingMutex<ExternalSurfaceSlot>>,
         child_pid: Option<u32>,
+        match_app_id: Option<String>,
+        keep_alive: bool,
     ) -> String {
+        if keep_alive {
+            self.send_pane_keep_alive(&pane_id, true);
+        }
         // sun_path is ~108 bytes; colons confuse Flatpak/XDG WAYLAND_DISPLAY parsers.
         // Sanitize plugin:<id>:<local> → plugin_<id>_<local> for the socket filename only.
         let socket_name = pane_wayland_socket_name(&pane_id, is_primary);
         let socket_path = self.runtime_dir.join(&socket_name);
         if !is_primary {
+            let _ = std::fs::remove_file(&socket_path);
+            let _ = std::fs::remove_file(format!("{}.lock", socket_path.display()));
             match ListeningSocket::bind_absolute(socket_path.clone()) {
                 Ok(socket) => {
                     info!("[lotus-nest] bound dedicated socket for pane '{}' at {:?}", pane_id, socket_path);
@@ -1574,6 +1635,7 @@ impl LotusWaylandServer {
         );
 
         let mut panes = self.panes.lock();
+        panes.retain(|p| p.pane_id != pane_id);
         panes.push(PaneRegistration {
             pane_id,
             is_primary,
@@ -1590,9 +1652,33 @@ impl LotusWaylandServer {
             surface_id: Arc::new(AtomicU32::new(u32::MAX)),
             active_surface_id: Arc::new(AtomicU32::new(u32::MAX)),
             shm_texture: Arc::new(ParkingMutex::new(None)),
+            match_app_id,
         });
 
         socket_name
+    }
+
+    pub fn unregister_pane(&self, pane_id: &str) {
+        let mut is_primary = false;
+        {
+            let mut panes = self.panes.lock();
+            is_primary = panes
+                .iter()
+                .any(|p| p.pane_id == pane_id && p.is_primary);
+            if !is_primary {
+                panes.retain(|p| p.pane_id != pane_id);
+            }
+        }
+        if is_primary {
+            return;
+        }
+        let socket_name = pane_wayland_socket_name(pane_id, false);
+        let socket_path = self.runtime_dir.join(&socket_name);
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(format!("{}.lock", socket_path.display()));
+        self.send_command(WaylandCommand::UnregisterPane {
+            pane_id: pane_id.to_string(),
+        });
     }
 
     pub fn send_resize_pane(&self, pane_id: &str, width: u32, height: u32) {
@@ -1614,6 +1700,21 @@ impl LotusWaylandServer {
         self.send_command(WaylandCommand::SetPaneVisible {
             pane_id: pane_id.to_string(),
             visible,
+        });
+    }
+
+    pub fn send_pane_keep_alive(&self, pane_id: &str, keep_alive: bool) {
+        self.send_command(WaylandCommand::SetPaneKeepAlive {
+            pane_id: pane_id.to_string(),
+            keep_alive,
+        });
+    }
+
+    pub fn send_pane_activity_heartbeat(&self, pane_id: &str, x: f64, y: f64) {
+        self.send_command(WaylandCommand::SendPaneActivityHeartbeat {
+            pane_id: pane_id.to_string(),
+            x,
+            y,
         });
     }
 
@@ -2292,6 +2393,8 @@ impl LotusWaylandServer {
                                     }
                                 }
                             }
+                        } else if !should_apply_non_primary_frame(&active_sid, surface_id) {
+                            apply = false;
                         }
 
                         if apply {
@@ -2549,6 +2652,8 @@ impl LotusWaylandServer {
                             }
                         }
                     }
+                } else if !should_apply_non_primary_frame(&active_sid, surface_id) {
+                    apply = false;
                 }
                 if !apply {
                     if commit_seq > 0 {
@@ -2959,6 +3064,7 @@ mod tests {
             surface_id: Arc::new(AtomicU32::new(u32::MAX)),
             active_surface_id: Arc::new(AtomicU32::new(u32::MAX)),
             shm_texture: Arc::new(ParkingMutex::new(None)),
+            match_app_id: None,
         }]));
         let s2p = Arc::new(ParkingMutex::new(std::collections::HashMap::new()));
         let splash = Arc::new(ParkingMutex::new(std::collections::HashSet::new()));
@@ -3011,5 +3117,18 @@ mod tests {
         tracker.on_surface_closed_at("game_surface", 30, t0 + Duration::from_millis(1800));
         assert!(!tracker.should_exit_after_grace(t0 + Duration::from_millis(2000), grace));
         assert!(tracker.should_exit_after_grace(t0 + Duration::from_millis(3600), grace));
+    }
+
+    #[test]
+    fn non_primary_frame_guard_blocks_auxiliary_surfaces() {
+        let active = AtomicU32::new(u32::MAX);
+        // First surface seeds active_sid when unset.
+        assert!(should_apply_non_primary_frame(&active, 42));
+        assert_eq!(active.load(Ordering::SeqCst), 42);
+        // Active toplevel continues to apply.
+        assert!(should_apply_non_primary_frame(&active, 42));
+        // Secondary auxiliary surface is rejected and does not overwrite texture.
+        assert!(!should_apply_non_primary_frame(&active, 99));
+        assert_eq!(active.load(Ordering::SeqCst), 42);
     }
 }

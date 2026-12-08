@@ -178,7 +178,7 @@ pub enum EngineCommand {
     SetMaxInnerSize(String, Option<winit::dpi::PhysicalSize<u32>>), // window_id, size (None = remove constraint)
 
     // Pane-specific commands
-    CreatePane(String, String, String, euclid::Rect<f32, servo::DeviceIndependentPixel>, i32, PaneAnchor, u32, bool), // window_id, pane_id, url, rect, z_index, anchor, dock_order, visible
+    CreatePane(String, String, String, euclid::Rect<f32, servo::DeviceIndependentPixel>, i32, PaneAnchor, u32, bool, Option<String>), // window_id, pane_id, url, rect, z_index, anchor, dock_order, visible, preload_script
     /// Linux sandbox remote pane (SHM + supervisor). Not available on Windows.
     #[cfg(target_os = "linux")]
     CreateRemotePane {
@@ -209,6 +209,19 @@ pub enum EngineCommand {
     BeginLayoutBatch(String), // window_id
     EndLayoutBatch(String), // window_id — flush one recalculate_layout
     SetPaneVisible(String, String, bool), // window_id, pane_id, visible
+    SetPaneKeepAliveWhenHidden(String, String, bool), // window_id, pane_id, keep_alive
+    SetPaneGameModeTouch(String, String, bool), // window_id, pane_id, enabled
+    SendPaneActivityHeartbeat(String, String, f64, f64), // window_id, pane_id, x, y
+    HasCookies {
+        url: String,
+        names: Vec<String>,
+        reply: std::sync::mpsc::Sender<Result<HashMap<String, bool>, String>>,
+    },
+    #[cfg(target_os = "linux")]
+    GetNestedWaylandInfo {
+        window_id: String,
+        reply: std::sync::mpsc::Sender<Option<(String, String)>>,
+    },
     SetPanePassthrough(String, String, bool), // window_id, pane_id, pointer_passthrough
     SetPaneBackdropBlur(
         String,
@@ -294,6 +307,11 @@ pub enum EngineCommand {
         resize_min_h: f32,
         resize_max_w: Option<f32>,
         resize_max_h: Option<f32>,
+        match_app_id: Option<String>,
+        keep_alive_when_hidden: bool,
+        game_mode_touch: bool,
+        media_role: Option<String>,
+        application_id: Option<String>,
     },
     #[cfg(target_os = "linux")]
     SetExternalClientSize {
@@ -508,8 +526,27 @@ impl LotusApp {
             // removed prefs.gfx_precache_shaders = true so that shaders compile lazily (Option A)
             // prefs.gfx_precache_shaders = true;
 
+            let mut opts = servo::Opts::default();
+            if let Ok(ua) = std::env::var("LOTUS_SERVO_USER_AGENT") {
+                let trimmed = ua.trim();
+                if !trimmed.is_empty() {
+                    prefs.user_agent = trimmed.to_string();
+                    info!("Rust: Servo custom user_agent configured");
+                }
+            }
+            if let Ok(profile_dir) = std::env::var("LOTUS_SERVO_PROFILE_DIR") {
+                let trimmed = profile_dir.trim();
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    let _ = std::fs::create_dir_all(&path);
+                    opts.config_dir = Some(path);
+                    info!("Rust: Servo persistent profile dir: {:?}", opts.config_dir);
+                }
+            }
+
             let waker = LotusWaker(self.proxy.clone(), self.pending_wake.clone());
             let servo = ServoBuilder::default()
+                .opts(opts)
                 .event_loop_waker(Box::new(waker))
                 .preferences(prefs)
                 .build();
@@ -896,6 +933,8 @@ fn nest_set_pane_visible(instance: &mut WindowInstance, pane_id: &str, visible: 
     if let Some(ref ws) = instance.nested_compositor {
         ws.lock().send_pane_visible(pane_id, visible);
     }
+    #[cfg(target_os = "linux")]
+    nest_sync_evdev_touch_capture(instance);
     instance.force_scene_repaint = true;
     instance.window.request_redraw();
 }
@@ -1198,6 +1237,11 @@ fn nest_is_primary_game(instance: &WindowInstance, pane_id: &str) -> bool {
 /// Sticky keyboard/click focus for overlay surfaces. Does not follow the mouse.
 #[cfg(target_os = "linux")]
 fn nest_set_keyboard_focus(instance: &mut WindowInstance, pane_id: &str) {
+    // Shell chrome bars never accept text input; tapping the header OSK button
+    // or nav rails must not steal keyboard/IME focus from Discord or other panes.
+    if matches!(pane_id, "status" | "nav-left" | "nav-right") {
+        return;
+    }
     instance.active_pane_id = pane_id.to_string();
     if let Some(pane) = instance.panes.get(pane_id) {
         if let Some(ref ws) = pane.external_wayland_server {
@@ -1243,8 +1287,10 @@ fn nest_apply_game_mode(
     let entering_game = !instance.game_mode && mode;
     instance.game_mode = mode;
     if entering_game {
-        // Fresh enter — no stale host-consumed press set.
+        // Fresh enter — no stale host-consumed press set or overlay resize state.
         instance.host_hotkey_pressed.clear();
+        instance.overlay_resize_hover = None;
+        instance.active_overlay_resize = None;
     }
     if let Some(ref ws) = instance.nested_compositor {
         // Nested compositor tracks host game-mode so new Discord toplevels never
@@ -1312,6 +1358,9 @@ fn nest_apply_game_mode(
         // Wear the live game shoes on the host (nest seat never went cold).
         nest_wear_game_pointer_shoes(instance, event_loop);
     } else {
+        if is_gamescope_session() {
+            instance.os_focused = true;
+        }
         let game_id = instance.primary_game_pane.clone();
         let overlay_ids: Vec<String> = instance
             .panes
@@ -1524,7 +1573,13 @@ fn nest_sync_evdev_mouse_capture(instance: &WindowInstance) {
 
 #[cfg(target_os = "linux")]
 fn nest_sync_evdev_touch_capture(instance: &WindowInstance) {
-    let active = nest_in_overlay_input_mode(instance) && instance.os_focused;
+    let has_visible_game_touch_pane = instance.game_mode
+        && instance
+            .panes
+            .values()
+            .any(|p| p.is_visible && p.game_mode_touch);
+    let active = (nest_in_overlay_input_mode(instance) || has_visible_game_touch_pane)
+        && instance.os_focused;
     crate::evdev_touch::set_active(active);
 }
 
@@ -2026,6 +2081,7 @@ fn dispatch_touch_point(
     point: Point2D<f32, DevicePixel>,
     time_ms: u32,
     scale_factor: f32,
+    allow_primary_fallback: bool,
 ) -> bool {
     instance.last_mouse_pos = point;
 
@@ -2084,7 +2140,33 @@ fn dispatch_touch_point(
             #[cfg(target_os = "linux")]
             {
                 if instance.game_mode {
-                    instance.primary_game_pane.clone()
+                    let mut sorted: Vec<_> = instance.panes.values().collect();
+                    sorted.sort_by_key(|p| -p.z_index);
+                    let game_touch_hit = sorted.into_iter().find_map(|pane| {
+                        if instance.primary_game_pane.as_deref() == Some(pane.id.as_str()) {
+                            return None;
+                        }
+                        if !pane.is_visible || !pane.game_mode_touch {
+                            return None;
+                        }
+                        let (px, py, pw, ph) = nest_pane_hit_rect(instance, pane, scale_factor);
+                        let rect = euclid::Rect::new(
+                            euclid::Point2D::new(px, py),
+                            euclid::Size2D::new(pw, ph),
+                        );
+                        if rect.contains(point) {
+                            Some(pane.id.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if game_touch_hit.is_some() {
+                        game_touch_hit
+                    } else if allow_primary_fallback {
+                        instance.primary_game_pane.clone()
+                    } else {
+                        None
+                    }
                 } else {
                     hit_test_pointer_pane(instance, point, scale_factor, true)
                         .map(|p| p.id.clone())
@@ -2155,7 +2237,13 @@ fn dispatch_touch_point(
     if let Some((ext_input, ext_ws, mx, my)) =
         touch_layout.as_ref().and_then(|(_, ext)| ext.clone())
     {
-        if nest_in_overlay_input_mode(instance) {
+        let allow_native_wl_touch = nest_in_overlay_input_mode(instance)
+            || (instance.game_mode
+                && instance
+                    .panes
+                    .get(&pane_id)
+                    .is_some_and(|p| p.game_mode_touch));
+        if allow_native_wl_touch {
             let slot = touch_id as u32;
             let needs_frame = match phase {
                 winit::event::TouchPhase::Started => {
@@ -4157,6 +4245,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         visible: true,
                         anchor: Some(if options.auto_resize_main { 1 } else { 0 }),
                         dock_order: Some(0),
+                        preload_script: options.preload_script.clone(),
                     });
                 }
 
@@ -4189,6 +4278,12 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     
                     let p_ucm = Rc::new(UserContentManager::new(&servo));
                     let theme_str = match mode { dark_light::Mode::Dark => "dark", _ => "light" };
+                    let env_preload = std::env::var("LOTUS_SERVO_PRELOAD_SCRIPT").ok();
+                    let eff_preload = pane_opt
+                        .preload_script
+                        .as_deref()
+                        .or(options.preload_script.as_deref())
+                        .or(env_preload.as_deref());
                     populate_track1_ucm(&p_ucm, &PaneScriptEnv {
                         role: classify_pane_role(&pane_opt.id, false),
                         msgpackr_source: msgpackr_source.as_str(),
@@ -4199,6 +4294,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         pane_id: &pane_opt.id,
                         theme: Some(theme_str),
                         scrollbar: Some(&scrollbar_config),
+                        preload_script: eff_preload,
                     });
                     
                     let mut p_builder = WebViewBuilder::new(&servo, p_offscreen.clone())
@@ -4270,6 +4366,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         #[cfg(target_os = "linux")]
                         external_client_upscale_sgsr: false,
                         overlay_resize: None,
+                        keep_alive_when_hidden: false,
+                        game_mode_touch: false,
                     };
                     panes.insert(pane_opt.id.clone(), pane);
                 }
@@ -4988,7 +5086,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     instance.window.set_max_inner_size(size);
                 }
             },
-            EngineCommand::CreatePane(window_id, pane_id, url, rect, z_index, anchor, dock_order, visible) => {
+            EngineCommand::CreatePane(window_id, pane_id, url, rect, z_index, anchor, dock_order, visible, preload_script) => {
                 let servo = self.ensure_servo().clone();
                 if let Some(instance) = self.windows.get_mut(&window_id) {
                     if pane_id == "main" {
@@ -5021,6 +5119,10 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     let origins_json = serde_json::to_string(&instance.trusted_origins)
                         .unwrap_or_else(|_| "[\"lotus-resource://localhost\"]".to_string());
 
+                    let env_preload = std::env::var("LOTUS_SERVO_PRELOAD_SCRIPT").ok();
+                    let eff_preload = preload_script
+                        .as_deref()
+                        .or(env_preload.as_deref());
                     populate_track1_ucm(&user_content_manager, &PaneScriptEnv {
                         role: classify_pane_role(&pane_id, false),
                         msgpackr_source: msgpackr_source.as_str(),
@@ -5031,6 +5133,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         pane_id: &pane_id,
                         theme: None,
                         scrollbar: Some(&instance.scrollbar_config),
+                        preload_script: eff_preload,
                     });
 
                     let servo_size = ServoPhysicalSize::new(
@@ -5126,6 +5229,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         #[cfg(target_os = "linux")]
                         external_client_upscale_sgsr: false,
                         overlay_resize: None,
+                        keep_alive_when_hidden: false,
+                        game_mode_touch: false,
                     };
                     let fixed = match anchor {
                         PaneAnchor::Left | PaneAnchor::Right => rect.size.width,
@@ -5250,6 +5355,8 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         #[cfg(target_os = "linux")]
                         external_client_upscale_sgsr: false,
                         overlay_resize: None,
+                        keep_alive_when_hidden: false,
+                        game_mode_touch: false,
                     };
                     let fixed = match anchor {
                         PaneAnchor::Left | PaneAnchor::Right => rect.size.width,
@@ -5283,7 +5390,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                 visible,
                 dbus_notifications,
                 dbus_notification_apps,
-                env: child_env,
+                env: mut child_env,
                 follow_dock,
                 client_width,
                 client_height,
@@ -5294,6 +5401,11 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                 resize_min_h,
                 resize_max_w,
                 resize_max_h,
+                match_app_id,
+                keep_alive_when_hidden,
+                game_mode_touch,
+                media_role,
+                application_id,
             } => {
                 let servo = self.ensure_servo().clone();
                 if let Some(instance) = self.windows.get_mut(&window_id) {
@@ -5405,7 +5517,35 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         (width, height),
                         surface_slot.clone(),
                         None,
+                        match_app_id,
+                        keep_alive_when_hidden,
                     );
+
+                    // Populate PipeWire / Pulse audio tags when requested.
+                    let mut pw_parts: Vec<String> = Vec::new();
+                    if let Some(ref role) = media_role {
+                        let r = role.trim();
+                        if !r.is_empty() {
+                            child_env
+                                .entry("PULSE_PROP_media.role".to_string())
+                                .or_insert_with(|| r.to_string());
+                            pw_parts.push(format!("media.role = \"{}\"", r.replace('"', "")));
+                        }
+                    }
+                    if let Some(ref app_id) = application_id {
+                        let a = app_id.trim();
+                        if !a.is_empty() {
+                            child_env
+                                .entry("PULSE_PROP_application.id".to_string())
+                                .or_insert_with(|| a.to_string());
+                            pw_parts.push(format!("application.id = \"{}\"", a.replace('"', "")));
+                        }
+                    }
+                    if !pw_parts.is_empty() {
+                        child_env
+                            .entry("PIPEWIRE_PROPS".to_string())
+                            .or_insert_with(|| format!("{{ {} }}", pw_parts.join(", ")));
+                    }
 
                     let mut child_pid: Option<u32> = None;
                     static EXTERNAL_SESSION_SEQ: std::sync::atomic::AtomicU64 =
@@ -5416,7 +5556,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         pane_id,
                         EXTERNAL_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     );
-                    {
+                    if !command.trim().is_empty() {
                         let isolated_runtime = wayland_server.lock().runtime_dir.clone();
                         let wayland_display = pane_socket_name;
                         // Poll Xwayland readiness without holding the server mutex across
@@ -5435,19 +5575,63 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             got
                         };
 
+                        let nested_wl_abs = isolated_runtime.join(&wayland_display);
+                        let is_flatpak = command == "flatpak";
+                        let wayland_client = is_flatpak || !is_primary;
+                        let mut host_wl_symlinked = false;
+                        let mut effective_wl_display = wayland_display.clone();
+
+                        if let Ok(host_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+                            let host_dir = std::path::PathBuf::from(&host_runtime);
+                            let child_wl_name = if is_primary {
+                                format!(
+                                    "wayland-nest-{}",
+                                    isolated_runtime
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("session")
+                                )
+                            } else {
+                                wayland_display.clone()
+                            };
+                            let link_path = host_dir.join(&child_wl_name);
+                            let _ = std::fs::remove_file(&link_path);
+                            if let Err(e) = std::os::unix::fs::symlink(&nested_wl_abs, &link_path) {
+                                warn!(
+                                    "[lotus-nest] failed to symlink nested Wayland into host runtime: {}",
+                                    e
+                                );
+                            } else {
+                                debug!(
+                                    "[lotus-nest] nested Wayland exposed to host runtime as {}",
+                                    child_wl_name
+                                );
+                                host_wl_symlinked = true;
+                                effective_wl_display = child_wl_name;
+                            }
+                        }
+
                         let mut effective_args = args.clone();
-                        if command == "flatpak" {
+                        if is_flatpak {
                             if let Some(pos) = effective_args.iter().position(|a| a == "run") {
                                 let mut to_insert = Vec::new();
                                 // Note: Do NOT use --nosocket=wayland or --nosocket=x11 as Flatpak's runner
                                 // forcefully unsets WAYLAND_DISPLAY and DISPLAY in the sandbox when those are present.
-                                // Complete sandbox isolation is achieved by redirecting XDG_RUNTIME_DIR to our
-                                // private session directory, so the app cannot see or reach /run/user/<uid>/wayland-0.
+                                // Keep the host XDG_RUNTIME_DIR whenever possible so D-Bus, portals, PipeWire,
+                                // and org.freedesktop.secrets (keyring/cookie decryption) work in Game Mode;
+                                // WAYLAND_DISPLAY is isolated via the symlinked per-pane socket.
                                 to_insert.push(format!("--filesystem={}", isolated_runtime.display()));
-                                to_insert.push(format!("--env=XDG_RUNTIME_DIR={}", isolated_runtime.display()));
-                                to_insert.push(format!("--env=WAYLAND_DISPLAY={}", wayland_display));
+                                if !host_wl_symlinked {
+                                    to_insert.push(format!("--env=XDG_RUNTIME_DIR={}", isolated_runtime.display()));
+                                }
+                                to_insert.push(format!("--env=WAYLAND_DISPLAY={}", effective_wl_display));
                                 if let Some(d) = x11_display {
                                     to_insert.push(format!("--env=DISPLAY=:{}", d));
+                                }
+                                for (k, v) in &child_env {
+                                    if k.starts_with("PULSE_PROP_") || k == "PIPEWIRE_PROPS" {
+                                        to_insert.push(format!("--env={}={}", k, v));
+                                    }
                                 }
                                 to_insert.push("--filesystem=/tmp".to_string());
 
@@ -5491,16 +5675,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             }
                         }
 
-                        // Flatpak stays in the hermetic runtime. Native/Proton children keep the
-                        // host XDG_RUNTIME_DIR (Steam IPC) and get a symlink to the nested
-                        // Wayland socket under that dir — absolute WAYLAND_DISPLAY paths are
-                        // flaky in Wine, and reusing the name "wayland-0" would hit the host.
-                        // Primary stays on nested X11 for Proton. Every other client keeps
-                        // its own pane socket; a single shared symlink would retarget them.
-                        let nested_wl_abs = isolated_runtime.join(&wayland_display);
-                        let is_flatpak = command == "flatpak";
-                        let wayland_client = is_flatpak || !is_primary;
-                        if is_flatpak {
+                        if is_flatpak && !host_wl_symlinked {
                             if let Some(app_id) = extract_flatpak_app_id(&effective_args) {
                                 if let Ok(host_runtime) = std::env::var("XDG_RUNTIME_DIR") {
                                     bridge_flatpak_discord_ipc(
@@ -5510,37 +5685,9 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                                     );
                                 }
                             }
-                            cmd.env("XDG_RUNTIME_DIR", &isolated_runtime);
-                            cmd.env("WAYLAND_DISPLAY", &wayland_display);
-                        } else if let Ok(host_runtime) = std::env::var("XDG_RUNTIME_DIR") {
-                            let host_dir = std::path::PathBuf::from(&host_runtime);
-                            let child_wl_name = if is_primary {
-                                format!(
-                                    "wayland-nest-{}",
-                                    isolated_runtime
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("session")
-                                )
-                            } else {
-                                wayland_display.clone()
-                            };
-                            let link_path = host_dir.join(&child_wl_name);
-                            let _ = std::fs::remove_file(&link_path);
-                            if let Err(e) = std::os::unix::fs::symlink(&nested_wl_abs, &link_path) {
-                                warn!(
-                                    "[lotus-nest] failed to symlink nested Wayland into host runtime: {}",
-                                    e
-                                );
-                                // Fallback: absolute path (libwayland accepts it).
-                                cmd.env("WAYLAND_DISPLAY", nested_wl_abs.as_os_str());
-                            } else {
-                                debug!(
-                                    "[lotus-nest] nested Wayland exposed to host runtime as {}",
-                                    child_wl_name
-                                );
-                                cmd.env("WAYLAND_DISPLAY", &child_wl_name);
-                            }
+                        }
+                        if host_wl_symlinked {
+                            cmd.env("WAYLAND_DISPLAY", &effective_wl_display);
                         } else {
                             cmd.env("WAYLAND_DISPLAY", nested_wl_abs.as_os_str());
                         }
@@ -5757,10 +5904,12 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         external_wayland_server: Some(wayland_server),
                         external_wayland_input: Some(wayland_input_handle),
                         external_child_pid: child_pid,
-                        external_session_tag: Some(session_tag),
+                        external_session_tag: if command.trim().is_empty() { None } else { Some(session_tag) },
                         external_follow_dock: overlay_follow,
                         external_client_upscale_sgsr: client_upscale_sgsr,
                         overlay_resize: overlay_resize.clone(),
+                        keep_alive_when_hidden,
+                        game_mode_touch,
                     };
 
                     let fixed = match anchor {
@@ -5776,6 +5925,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         dock_order as usize,
                     );
                     instance.panes.insert(pane_id, pane);
+                    nest_sync_evdev_touch_capture(instance);
                     let physical_size = instance.window.inner_size();
                     let scale_factor = instance.window.scale_factor() as f32;
                     instance.recalculate_layout(physical_size, scale_factor);
@@ -5848,9 +5998,32 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                 self.apply_controller_pad_key(&window_id, &pane_id, keycode, pressed);
             },
             #[cfg(target_os = "linux")]
-            EngineCommand::SetOskActive(_window_id, active) => {
+            EngineCommand::SetOskActive(window_id, active) => {
                 crate::evdev_pad::set_osk_active(active);
                 crate::evdev_touch::set_osk_active(active);
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    if active {
+                        if nest_in_overlay_input_mode(instance) {
+                            if instance.active_pane_id.is_empty()
+                                || nest_is_primary_game(instance, &instance.active_pane_id)
+                            {
+                                nest_seat_overlay_keyboard_target(instance);
+                            } else {
+                                let pane_id = instance.active_pane_id.clone();
+                                if let Some(pane) = instance.panes.get(&pane_id) {
+                                    if let Some(ref ws) = pane.external_wayland_server {
+                                        ws.lock().focus_pane(&pane_id);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if is_gamescope_session() {
+                            instance.os_focused = true;
+                        }
+                        nest_sync_evdev_touch_capture(instance);
+                    }
+                }
             },
             #[cfg(target_os = "linux")]
             EngineCommand::EvdevTouchFrame {
@@ -5859,7 +6032,12 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                 time_ms,
             } => {
                 if let Some(instance) = self.windows.get_mut(&window_id) {
-                    if !nest_in_overlay_input_mode(instance) {
+                    let has_visible_game_touch = instance.game_mode
+                        && instance
+                            .panes
+                            .values()
+                            .any(|p| p.is_visible && p.game_mode_touch);
+                    if !nest_in_overlay_input_mode(instance) && !has_visible_game_touch {
                         return;
                     }
                     if !instance.os_focused && is_gamescope_session() {
@@ -5892,6 +6070,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             point,
                             time_ms,
                             scale_factor,
+                            false,
                         ) {
                             needs_wl_frame = true;
                         }
@@ -6132,10 +6311,18 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                 if let Some(instance) = self.windows.get_mut(&window_id) {
                     crate::gl::compositor::destroy_local_ghost(instance, &pane_id);
                     let _ = instance.panes.remove(&pane_id);
+                    #[cfg(target_os = "linux")]
+                    {
+                        if let Some(ref ws) = instance.nested_compositor {
+                            ws.lock().unregister_pane(&pane_id);
+                        }
+                        nest_sync_evdev_touch_capture(instance);
+                    }
                     // Focus fallback: If the removed pane was active, move focus to primary.
                     if instance.active_pane_id == pane_id {
                         instance.active_pane_id = instance.primary_pane_id.clone();
                     }
+                    instance.window.request_redraw();
                 }
             },
             #[cfg(target_os = "linux")]
@@ -6392,6 +6579,85 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                     instance.recalculate_layout(physical_size, scale_factor);
                     instance.window.request_redraw();
                 }
+            },
+            EngineCommand::SetPaneKeepAliveWhenHidden(window_id, pane_id, keep_alive) => {
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    if let Some(pane) = instance.panes.get_mut(&pane_id) {
+                        pane.keep_alive_when_hidden = keep_alive;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref ws) = instance.nested_compositor {
+                        ws.lock().send_pane_keep_alive(&pane_id, keep_alive);
+                    }
+                }
+            },
+            EngineCommand::SetPaneGameModeTouch(window_id, pane_id, enabled) => {
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    if let Some(pane) = instance.panes.get_mut(&pane_id) {
+                        pane.game_mode_touch = enabled;
+                    }
+                    #[cfg(target_os = "linux")]
+                    nest_sync_evdev_touch_capture(instance);
+                }
+            },
+            EngineCommand::SendPaneActivityHeartbeat(window_id, pane_id, x, y) => {
+                if let Some(instance) = self.windows.get_mut(&window_id) {
+                    if let Some(pane) = instance.panes.get_mut(&pane_id) {
+                        let handled_external = {
+                            #[cfg(target_os = "linux")]
+                            {
+                                if let Some(ref ws) = pane.external_wayland_server {
+                                    ws.lock().send_pane_activity_heartbeat(&pane_id, x, y);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                false
+                            }
+                        };
+                        if !handled_external && !pane.is_remote {
+                            let pt1 = servo::WebViewPoint::Device(Point2D::new(x as f32, y as f32));
+                            let pt2 = servo::WebViewPoint::Device(Point2D::new((x + 1.0) as f32, y as f32));
+                            pane.webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(pt1)));
+                            pane.webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(pt2)));
+                            pane.webview.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(pt1)));
+                        }
+                    }
+                }
+            },
+            #[cfg(target_os = "linux")]
+            EngineCommand::GetNestedWaylandInfo { window_id, reply } => {
+                let info = self.windows.get(&window_id).and_then(|instance| {
+                    instance.nested_compositor.as_ref().map(|ws| {
+                        let srv = ws.lock();
+                        (
+                            srv.socket_name.clone(),
+                            srv.runtime_dir.to_string_lossy().into_owned(),
+                        )
+                    })
+                });
+                let _ = reply.send(info);
+            },
+            EngineCommand::HasCookies { url, names, reply } => {
+                let res = match url::Url::parse(&url) {
+                    Ok(parsed) => {
+                        let servo = self.ensure_servo();
+                        let cookies = servo
+                            .site_data_manager()
+                            .cookies_for_url(parsed, servo::CookieSource::HTTP);
+                        let mut out = HashMap::with_capacity(names.len());
+                        for name in names {
+                            let present = cookies.iter().any(|c| c.name() == name);
+                            out.insert(name, present);
+                        }
+                        Ok(out)
+                    }
+                    Err(e) => Err(format!("invalid url: {}", e)),
+                };
+                let _ = reply.send(res);
             },
             EngineCommand::SetPanePassthrough(window_id, pane_id, passthrough) => {
                 if let Some(instance) = self.windows.get_mut(&window_id) {
@@ -7910,7 +8176,9 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             return;
                         }
 
-                        if overlay_resize_handle_cursor(instance, point, scale_factor) {
+                        if !instance.game_mode
+                            && overlay_resize_handle_cursor(instance, point, scale_factor)
+                        {
                             return;
                         }
 
@@ -9049,6 +9317,14 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                         }
                     },
                     WindowEvent::Touch(touch) => {
+                        #[cfg(target_os = "linux")]
+                        if nest_in_overlay_input_mode(instance)
+                            && !instance.os_focused
+                            && is_gamescope_session()
+                        {
+                            instance.os_focused = true;
+                            nest_sync_evdev_touch_capture(instance);
+                        }
                         let scale_factor = instance.window.scale_factor() as f32;
                         let point = Point2D::new(touch.location.x as f32, touch.location.y as f32);
                         #[cfg(target_os = "linux")]
@@ -9064,6 +9340,7 @@ impl ApplicationHandler<EngineCommand> for LotusApp {
                             point,
                             time_ms,
                             scale_factor,
+                            true,
                         );
                         #[cfg(target_os = "linux")]
                         if needs_wl_frame {

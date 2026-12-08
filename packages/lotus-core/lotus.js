@@ -2225,6 +2225,20 @@ class Pane extends EventEmitter {
         this.window.handle.setPaneVisible(this.id, this.visible);
     }
 
+    setKeepAliveWhenHidden(enabled) {
+        this.keepAliveWhenHidden = !!enabled;
+        _callNapiOptional(this.window.handle, 'setPaneKeepAliveWhenHidden', this.id, this.keepAliveWhenHidden);
+    }
+
+    setGameModeTouch(enabled) {
+        this.gameModeTouch = !!enabled;
+        _callNapiOptional(this.window.handle, 'setPaneGameModeTouch', this.id, this.gameModeTouch);
+    }
+
+    sendActivityHeartbeat(x = 8, y = 8) {
+        _callNapiOptional(this.window.handle, 'sendPaneActivityHeartbeat', this.id, Number(x) || 0, Number(y) || 0);
+    }
+
     /** Skip hit-testing so clicks fall through (atrium crosshair / game-mode overlay-only). */
     setPassthrough(passthrough) {
         this.pointerPassthrough = !!passthrough;
@@ -2631,7 +2645,7 @@ class ServoWindow extends EventEmitter {
         if (this.panes.has(id)) {
             throw new Error(`Pane with id '${id}' already exists`);
         }
-        const { url = 'about:blank', x = 0, y = 0, width = 0, height = 0, zIndex = 0, anchor = 0, dockOrder = 0, visible = true, pointerPassthrough = false } = options;
+        const { url = 'about:blank', x = 0, y = 0, width = 0, height = 0, zIndex = 0, anchor = 0, dockOrder = 0, visible = true, pointerPassthrough = false, preloadScript = null } = options;
         const isInternalPane = id.startsWith('__lotus_');
         const isSecure = !isInternalPane && (options.sandbox === true || options.secure === true || (options.sandbox !== false && options.secure !== false && this._finalOptions && (this._finalOptions.sandbox === true || this._finalOptions.secure === true)));
         const isIsolated = isSecure && (options.isolated === true || (options.isolated !== false && this._finalOptions && this._finalOptions.isolated === true));
@@ -2738,7 +2752,7 @@ class ServoWindow extends EventEmitter {
                 pane.emit('error', err);
             });
         } else {
-            this.handle.createPane(id, url, x, y, width, height, zIndex, anchor, dockOrder, visible);
+            this.handle.createPane(id, url, x, y, width, height, zIndex, anchor, dockOrder, visible, preloadScript || null);
         }
 
         this.panes.set(id, pane);
@@ -2805,6 +2819,21 @@ class ServoWindow extends EventEmitter {
         }
         const clientUpscaleSgsr = options.clientUpscale === 'sgsr';
         const resize = parseOverlayResize(options.resizable);
+        const matchAppId =
+            typeof options.matchAppId === 'string' && options.matchAppId.trim()
+                ? options.matchAppId.trim()
+                : null;
+        const keepAliveWhenHidden = !!options.keepAliveWhenHidden;
+        const gameModeTouch = !!options.gameModeTouch;
+        const audioTag = options.audioTag && typeof options.audioTag === 'object' ? options.audioTag : null;
+        const mediaRole =
+            audioTag && typeof audioTag.mediaRole === 'string' && audioTag.mediaRole.trim()
+                ? audioTag.mediaRole.trim()
+                : null;
+        const applicationId =
+            audioTag && typeof audioTag.applicationId === 'string' && audioTag.applicationId.trim()
+                ? audioTag.applicationId.trim()
+                : null;
 
         if (typeof this.handle.createExternalAppPane === 'function') {
             this.handle.createExternalAppPane(
@@ -2831,7 +2860,12 @@ class ServoWindow extends EventEmitter {
                 resize.minW,
                 resize.minH,
                 resize.maxW,
-                resize.maxH
+                resize.maxH,
+                matchAppId,
+                keepAliveWhenHidden,
+                gameModeTouch,
+                mediaRole,
+                applicationId
             );
         } else {
             console.warn('[lotus-nest] createExternalAppPane not supported on this platform');
@@ -2840,11 +2874,43 @@ class ServoWindow extends EventEmitter {
         pane._externalFollowsDock = followDock;
         pane._externalClientSize =
             followDock ? null : { width: clientWidth, height: clientHeight };
+        pane.keepAliveWhenHidden = keepAliveWhenHidden;
+        pane.gameModeTouch = gameModeTouch;
         this.panes.set(id, pane);
         if (options.pointerPassthrough) {
             pane.setPassthrough(true);
         }
         return pane;
+    }
+
+    getNestedWaylandInfo() {
+        if (!this.handle || typeof this.handle.getNestedWaylandInfo !== 'function') {
+            return null;
+        }
+        return this.handle.getNestedWaylandInfo() || null;
+    }
+
+    hasCookies(url, names = []) {
+        if (!this.handle || typeof this.handle.hasCookies !== 'function') {
+            return {};
+        }
+        return this.handle.hasCookies(String(url), Array.isArray(names) ? names.map(String) : []);
+    }
+
+    setPaneKeepAliveWhenHidden(paneId, enabled) {
+        const pane = this.panes.get(paneId);
+        if (pane) pane.setKeepAliveWhenHidden(enabled);
+        else _callNapiOptional(this.handle, 'setPaneKeepAliveWhenHidden', paneId, !!enabled);
+    }
+
+    setPaneGameModeTouch(paneId, enabled) {
+        const pane = this.panes.get(paneId);
+        if (pane) pane.setGameModeTouch(enabled);
+        else _callNapiOptional(this.handle, 'setPaneGameModeTouch', paneId, !!enabled);
+    }
+
+    sendPaneActivityHeartbeat(paneId, x = 8, y = 8) {
+        _callNapiOptional(this.handle, 'sendPaneActivityHeartbeat', paneId, Number(x) || 0, Number(y) || 0);
     }
 
     /**

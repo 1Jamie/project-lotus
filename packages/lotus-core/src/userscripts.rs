@@ -54,6 +54,7 @@ pub struct PaneScriptEnv<'a> {
     pub pane_id: &'a str,
     pub theme: Option<&'a str>,
     pub scrollbar: Option<&'a ScrollbarConfig>,
+    pub preload_script: Option<&'a str>,
 }
 
 fn inject_host_ipc(ucm: &UserContentManager, env: &PaneScriptEnv<'_>) -> usize {
@@ -104,7 +105,15 @@ pub fn populate_track1_ucm(ucm: &UserContentManager, env: &PaneScriptEnv<'_>) ->
         PaneScriptRole::RemoteSandbox => 0,
         PaneScriptRole::SelectOverlay | PaneScriptRole::CrashChrome => inject_host_ipc(ucm, env),
         PaneScriptRole::Track1AppPane => {
-            let mut added = inject_host_ipc(ucm, env);
+            let mut added = 0usize;
+            if let Some(preload) = env.preload_script {
+                let trimmed = preload.trim();
+                if !trimmed.is_empty() {
+                    ucm.add_script(Rc::new(UserScript::from(trimmed)));
+                    added += 1;
+                }
+            }
+            added += inject_host_ipc(ucm, env);
 
             if let Some(theme) = env.theme {
                 let theme_script = format!(

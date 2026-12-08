@@ -102,6 +102,12 @@ pub fn associate_gpu_webgl_broker_pane(_fd: i32, _pane_id: String) -> napi::Resu
 
 
 #[napi(object)]
+pub struct NestedWaylandInfo {
+    pub socket_name: String,
+    pub runtime_dir: String,
+}
+
+#[napi(object)]
 pub struct JsBackdropBlurOptions {
     pub enabled: Option<bool>,
     pub passes: Option<u32>,
@@ -287,7 +293,20 @@ impl WindowHandle {
     }
 
     #[napi]
-    pub fn create_pane(&self, pane_id: String, url: String, x: f64, y: f64, width: f64, height: f64, z_index: i32, anchor: Option<u32>, dock_order: Option<u32>, visible: Option<bool>) {
+    pub fn create_pane(
+        &self,
+        pane_id: String,
+        url: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        z_index: i32,
+        anchor: Option<u32>,
+        dock_order: Option<u32>,
+        visible: Option<bool>,
+        preload_script: Option<String>,
+    ) {
         if let Some(proxy) = EVENT_LOOP_PROXY.get() {
             let rect: euclid::Rect<f32, servo::DeviceIndependentPixel> = euclid::Rect::new(euclid::Point2D::new(x as f32, y as f32), euclid::Size2D::new(width as f32, height as f32));
             let _ = proxy.send_event(EngineCommand::CreatePane(
@@ -299,6 +318,7 @@ impl WindowHandle {
                 PaneAnchor::from(anchor.unwrap_or(0)), 
                 dock_order.unwrap_or(0),
                 visible.unwrap_or(true),
+                preload_script,
             ));
         }
     }
@@ -394,6 +414,11 @@ impl WindowHandle {
         resize_min_h: Option<f64>,
         resize_max_w: Option<f64>,
         resize_max_h: Option<f64>,
+        match_app_id: Option<String>,
+        keep_alive_when_hidden: Option<bool>,
+        game_mode_touch: Option<bool>,
+        media_role: Option<String>,
+        application_id: Option<String>,
     ) {
         #[cfg(not(target_os = "linux"))]
         {
@@ -423,6 +448,11 @@ impl WindowHandle {
                 resize_min_h,
                 resize_max_w,
                 resize_max_h,
+                match_app_id,
+                keep_alive_when_hidden,
+                game_mode_touch,
+                media_role,
+                application_id,
             );
             return;
         }
@@ -457,6 +487,11 @@ impl WindowHandle {
                 resize_min_h: resize_min_h.map(|v| v as f32).unwrap_or(32.0),
                 resize_max_w: max_w,
                 resize_max_h: max_h,
+                match_app_id: match_app_id.filter(|s| !s.trim().is_empty()),
+                keep_alive_when_hidden: keep_alive_when_hidden.unwrap_or(false),
+                game_mode_touch: game_mode_touch.unwrap_or(false),
+                media_role: media_role.filter(|s| !s.trim().is_empty()),
+                application_id: application_id.filter(|s| !s.trim().is_empty()),
             });
         }
     }
@@ -890,6 +925,94 @@ impl WindowHandle {
     pub fn set_pane_visible(&self, pane_id: String, visible: bool) {
         if let Some(proxy) = EVENT_LOOP_PROXY.get() {
             let _ = proxy.send_event(EngineCommand::SetPaneVisible(self.id.clone(), pane_id, visible));
+        }
+    }
+
+    #[napi]
+    pub fn set_pane_keep_alive_when_hidden(&self, pane_id: String, keep_alive: bool) {
+        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(EngineCommand::SetPaneKeepAliveWhenHidden(
+                self.id.clone(),
+                pane_id,
+                keep_alive,
+            ));
+        }
+    }
+
+    #[napi]
+    pub fn set_pane_game_mode_touch(&self, pane_id: String, enabled: bool) {
+        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(EngineCommand::SetPaneGameModeTouch(
+                self.id.clone(),
+                pane_id,
+                enabled,
+            ));
+        }
+    }
+
+    #[napi]
+    pub fn send_pane_activity_heartbeat(&self, pane_id: String, x: f64, y: f64) {
+        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(EngineCommand::SendPaneActivityHeartbeat(
+                self.id.clone(),
+                pane_id,
+                x,
+                y,
+            ));
+        }
+    }
+
+    #[napi]
+    pub fn get_nested_wayland_info(&self) -> Option<NestedWaylandInfo> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let proxy = EVENT_LOOP_PROXY.get()?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            if proxy
+                .send_event(EngineCommand::GetNestedWaylandInfo {
+                    window_id: self.id.clone(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return None;
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .ok()
+                .flatten()
+                .map(|(socket_name, runtime_dir)| NestedWaylandInfo {
+                    socket_name,
+                    runtime_dir,
+                })
+        }
+    }
+
+    /// Boolean-only check for cookie presence in Servo's cookie jar for `url`.
+    /// Never exposes cookie values across the boundary.
+    #[napi]
+    pub fn has_cookies(&self, url: String, names: Vec<String>) -> napi::Result<HashMap<String, bool>> {
+        let Some(proxy) = EVENT_LOOP_PROXY.get() else {
+            return Err(napi::Error::from_reason("Lotus event loop not initialized"));
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        if proxy
+            .send_event(EngineCommand::HasCookies {
+                url,
+                names,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return Err(napi::Error::from_reason("Failed to dispatch has_cookies"));
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(map)) => Ok(map),
+            Ok(Err(msg)) => Err(napi::Error::from_reason(msg)),
+            Err(_) => Err(napi::Error::from_reason("Timed out waiting for has_cookies")),
         }
     }
 

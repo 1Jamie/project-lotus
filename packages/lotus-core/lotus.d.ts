@@ -123,6 +123,8 @@ export interface PaneOptions {
   allowedChannels?: string[];
   /** Allowed origins for Track 2 IPC */
   trustedOrigins?: string[];
+  /** Optional JS preload script injected before document parsing */
+  preloadScript?: string;
   /** Run in a separate process (defaults to true when sandbox is enabled) */
   separateProcess?: boolean;
 }
@@ -222,6 +224,8 @@ export interface WindowOptions {
   /** Track 2 authorized capability channels */
   allowedChannels?: string[];
   trustedOrigins?: string[];
+  /** Optional JS preload script injected before document parsing */
+  preloadScript?: string;
 }
 
 export interface ResizePayload {
@@ -253,6 +257,10 @@ export declare class Pane extends EventEmitter {
   /** Update Weight sizing for a leaf in the layout tree (tree-backed layouts). */
   setWeight(weight: number): void;
   setVisible(visible: boolean): void;
+  setKeepAliveWhenHidden(enabled: boolean): void;
+  setVirtualSeat(enabled: boolean): void;
+  setGameModeTouch(enabled: boolean): void;
+  sendActivityHeartbeat(x?: number, y?: number): void;
   isVisible(): boolean;
   toggleVisible(): boolean;
   focus(): void;
@@ -310,6 +318,12 @@ export declare class ServoWindow extends EventEmitter {
   sendToRenderer(channel: string, data: any, immediate?: boolean): void;
   sendToPaneRenderer(paneId: string, channel: string, data: any, immediate?: boolean): void;
   setGameActivityProbe(enabled: boolean, intervalMs?: number): void;
+  getNestedWaylandInfo(): { socketName: string; runtimeDir: string } | null;
+  hasCookies(url: string, names: string[]): Record<string, boolean>;
+  setPaneKeepAliveWhenHidden(paneId: string, enabled: boolean): void;
+  setPaneVirtualSeat(paneId: string, enabled: boolean): void;
+  setPaneGameModeTouch(paneId: string, enabled: boolean): void;
+  sendPaneActivityHeartbeat(paneId: string, x?: number, y?: number): void;
 
   /**
    * Events:
