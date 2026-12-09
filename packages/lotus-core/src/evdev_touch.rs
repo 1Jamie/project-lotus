@@ -1,4 +1,4 @@
-//! Read-only evdev touchscreen monitor (`atrium-evdev-touch`) for Gamescope overlay mode.
+//! Read-only evdev touchscreen monitor (`lotus-evdev-touch`) for Gamescope overlay mode.
 //!
 //! Opens direct touchscreens `O_RDONLY | O_NONBLOCK` (never `EVIOCGRAB`, never writes)
 //! so Gamescope and Steam Overlay keep native input ownership while Atrium overlay
@@ -288,17 +288,18 @@ fn detect_drm_panel_rotation() -> Option<u32> {
 }
 
 fn resolve_calibration() -> CalibrationMatrix {
-    if let Ok(raw) = std::env::var("ATRIUM_TOUCH_CALIBRATION_MATRIX") {
-        if let Some(mat) = CalibrationMatrix::parse_env(&raw) {
+    let cfg = crate::nest_config::get();
+    if let Some(ref raw) = cfg.touch_calibration_matrix {
+        if let Some(mat) = CalibrationMatrix::parse_env(raw) {
             return mat;
         }
-        warn!("[evdev-touch] invalid ATRIUM_TOUCH_CALIBRATION_MATRIX={raw:?}");
+        warn!("[evdev-touch] invalid touch_calibration_matrix={raw:?}");
     }
-    if let Ok(raw) = std::env::var("ATRIUM_TOUCH_ROTATION") {
+    if let Some(ref raw) = cfg.touch_rotation {
         if let Ok(deg) = raw.trim().parse::<u32>() {
             return CalibrationMatrix::from_rotation_degrees(deg);
         }
-        warn!("[evdev-touch] invalid ATRIUM_TOUCH_ROTATION={raw:?}");
+        warn!("[evdev-touch] invalid touch_rotation={raw:?}");
     }
     if let Some(deg) = detect_drm_panel_rotation() {
         info!("[evdev-touch] auto-detected DRM panel_orientation rotation={deg}deg");
@@ -799,17 +800,9 @@ static TARGET: Mutex<Option<(String, EventLoopProxy<EngineCommand>)>> = Mutex::n
 static WAKE_EVENTFD: OnceLock<RawFd> = OnceLock::new();
 
 fn env_enabled() -> bool {
-    *ENABLED_CONFIG.get_or_init(|| {
-        match std::env::var("ATRIUM_EVDEV_TOUCH")
-            .ok()
-            .map(|v| v.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("1") | Some("true") | Some("yes") => true,
-            Some("0") | Some("false") | Some("no") => false,
-            _ => crate::app::is_gamescope_session_pub(),
-        }
-    })
+    crate::nest_config::get()
+        .evdev_touch
+        .unwrap_or_else(crate::app::is_gamescope_session_pub)
 }
 
 fn enabled() -> bool {
@@ -825,13 +818,10 @@ fn debounce_ns() -> u64 {
     if rt != u64::MAX {
         return rt;
     }
-    *DEBOUNCE_NS.get_or_init(|| {
-        let ms = std::env::var("ATRIUM_TOUCH_POINTER_DEBOUNCE_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_POINTER_DEBOUNCE_MS);
-        ms.saturating_mul(1_000_000)
-    })
+    let ms = crate::nest_config::get()
+        .touch_pointer_debounce_ms
+        .unwrap_or(DEFAULT_POINTER_DEBOUNCE_MS);
+    ms.saturating_mul(1_000_000)
 }
 
 pub fn set_user_enabled(on: bool) {
@@ -958,7 +948,7 @@ pub fn ensure_started(window_id: String, proxy: EventLoopProxy<EngineCommand>) {
     let _ = wake_fd();
     STARTED.get_or_init(|| {
         let _ = thread::Builder::new()
-            .name("atrium-evdev-touch".into())
+            .name("lotus-evdev-touch".into())
             .spawn(run_watcher);
     });
     wake_thread();
@@ -1073,7 +1063,7 @@ fn emit_frame(events: Vec<EvdevTouchPoint>, now_ns: u64, active_count: u32) {
 }
 
 fn run_watcher() {
-    let pinned_filter = std::env::var("ATRIUM_EVDEV_TOUCH_DEVICE_NAME").ok();
+    let pinned_filter = crate::nest_config::get().evdev_touch_device_name;
     let mut cal = resolve_runtime_calibration();
     let mut tracked: Option<TrackedTouch> = None;
 

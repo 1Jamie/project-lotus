@@ -154,12 +154,7 @@ static TARGET: Mutex<Option<WaylandInputHandle>> = Mutex::new(None);
 static WAKE_EVENTFD: OnceLock<RawFd> = OnceLock::new();
 
 fn env_disabled() -> bool {
-    *DISABLED.get_or_init(|| {
-        matches!(
-            std::env::var("ATRIUM_EVDEV_MOUSE").as_deref(),
-            Ok("0") | Ok("false")
-        )
-    })
+    matches!(crate::nest_config::get().evdev_mouse, Some(false))
 }
 
 fn disabled() -> bool {
@@ -252,7 +247,7 @@ pub fn ensure_started(target: WaylandInputHandle) {
     let _ = wake_fd();
     STARTED.get_or_init(|| {
         let _ = thread::Builder::new()
-            .name("atrium-evdev-mouse".into())
+            .name("lotus-evdev-mouse".into())
             .spawn(run_watcher);
     });
     wake_thread();

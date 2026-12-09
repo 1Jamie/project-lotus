@@ -16,9 +16,9 @@ Gamescope / Steam Game Mode host tagging still runs when the session is detected
 
 ## Gamescope ScreenCast (Go Live)
 
-**Gamescope-as-session** (Steam Game Mode, `XDG_CURRENT_DESKTOP` contains `gamescope`, or `ATRIUM_OWN_SCREENCAST=1`): Lotus claims `org.freedesktop.impl.portal.desktop.atrium`, shows Atrium’s share picker, then returns Gamescope’s PipeWire node. Atrium forces XDP onto `gamescope-portals.conf` for that run and restores the prior desktop on exit.
+**Gamescope-as-session** (Steam Game Mode, `XDG_CURRENT_DESKTOP` contains `gamescope`, or `setNestConfig({ screencastMode: 'own' })`): Lotus claims the configured `portalBusName` (e.g. `org.freedesktop.impl.portal.desktop.atrium`), asks the host app for a share pick via `${ipcPrefix}-screencast-pick`, then returns Gamescope’s PipeWire node.
 
-**Desktop session** (GNOME/KDE/…, even with nested gamescope): Atrium does **not** own ScreenCast. Host XDP + their chooser handle share (e.g. pick the Atrium window). Override with `ATRIUM_SCREENCAST=1` / `0` if needed.
+**Desktop session** (GNOME/KDE/…, even with nested gamescope): Lotus does **not** own ScreenCast (`screencastMode: 'auto'`). Host XDP + their chooser handle share. Override via `setNestConfig({ screencastMode: 'own' | 'host' })` (or `ATRIUM_SCREENCAST=1|0` when running Atrium).
 
 ## Nest window APIs
 
@@ -56,7 +56,7 @@ Pressed matches emit renderer IPC `nest:hotkey` `{ id }`. Matching Released for 
 | `nest:game-mode` | `{ game_mode: boolean }` |
 | `nest:fullscreen` | `{ fullscreen: boolean }` |
 
-Product apps (e.g. atrium) forward these to Node and own UX — they are consumers, not part of the nest engine contract.
+Product apps (e.g. atrium) forward these to Node and own UX; they are consumers, not part of the nest engine contract.
 
 ## Atrium (reference consumer)
 

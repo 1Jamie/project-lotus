@@ -1,12 +1,12 @@
 # Contributing to @lotus-gui/core
 
-Thanks for your interest in contributing to Lotus! The repo is an **npm workspaces** monorepo for `@lotus-gui/core` and `@lotus-gui/dev`, plus sibling Rust crates `packages/lotus-engine` and `packages/lotus-supervisor` for Linux process-isolated sandboxes. You can build and test the host runtime from the repo root or inside `packages/lotus-core`; build the engine/supervisor crates when working on the sandboxed path.
+Thanks for your interest in contributing to Lotus! The repo is an **npm workspaces** monorepo for `@lotus-gui/core` and `@lotus-gui/dev`. You can build and test the host runtime from the repo root or inside `packages/lotus-core`.
 
 ---
 
 ## Building Locally
 
-> **Note:** By default, `npm install` downloads pre-built `.node` binaries for end-users. When working on the Rust code (`src/*.rs`), run the build scripts below to compile your local changes. Servo is the git submodule at `packages/lotus-core/servo` (tag `v0.7.0`) plus `patches/servo-v0.7.0-webgl-broker.patch`, applied automatically by `npm run build` / `scripts/apply-servo-patch.sh`.
+> **Note:** By default, `npm install` downloads pre-built `.node` binaries for end-users. When working on the Rust code (`src/*.rs`), run the build scripts below to compile your local changes. `@lotus-gui/core` builds directly against stock `crates.io` `servo` (`=0.7.0`) across all platforms.
 
 ### From the Monorepo Root
 ```bash
@@ -45,23 +45,10 @@ npm run multipane-test-app
 
 # 3. High-frequency IPC stress benchmark
 npm run benchmark
-
-# 4. Process-isolated sandbox + Track 2 + WebGL broker showcase
-npm run sandbox-test-app
 ```
-
-### Sandbox / WebGL broker debug flags
-
-| Variable | Effect |
-|----------|--------|
-| `LOTUS_DISABLE_GPU_BROKER=1` | Skip host GPU socket registration at sandbox spawn (no `LOTUS_GPU_FD` on the child). |
-| `LOTUS_WEBGL_HOLE_PUNCH` | Experimental opaque WebGL hole-punch on the host compositor (off by default). |
-| `LOTUS_GPU_FD` | Internal FD set by the launcher for the engine—do not set this in apps. |
 
 ---
 
 ## Servo
 
-Lotus depends on the published `servo` crate at version 0.7.0. Trusted panes use `LotusPaneContext`, a `RenderingContext` in this crate, so each pane paints into its own framebuffer on the window GL context. The compositor blits those framebuffers into the scene.
-
-Sandboxed `lotus-engine` uses `SoftwareRenderingContext` + sealed SHM for page pixels. Canvas WebGL is brokered to the host via `patches/servo-v0.7.0-webgl-broker.patch` and `src/gl/webgl_broker.rs` when `LOTUS_GPU_FD` is present. Use the env flags above only when debugging those paths.
+Lotus depends on the published stock `servo` crate on crates.io at version `0.7.0`. Panes use `LotusPaneContext`, a `RenderingContext` in this crate, so each pane paints into its own framebuffer on the window GL context and the compositor blits those framebuffers into the scene. *(The earlier Linux multi-process `lotus-supervisor` / `lotus-engine` / WebGL-broker experiment is archived on branch `archive/engine-sandbox`.)*

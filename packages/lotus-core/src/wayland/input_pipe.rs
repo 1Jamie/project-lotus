@@ -14,12 +14,11 @@ const WL_FIXED_SCALE: f64 = 256.0;
 static SENS_BITS: AtomicU64 = AtomicU64::new(0);
 static SENS_INIT: OnceLock<()> = OnceLock::new();
 
-/// User sensitivity multiplier (`ATRIUM_MOUSE_SENSITIVITY`), strictly 1.0 by default.
+/// User sensitivity multiplier, strictly 1.0 by default.
 pub fn mouse_sensitivity() -> f64 {
     SENS_INIT.get_or_init(|| {
-        let initial = std::env::var("ATRIUM_MOUSE_SENSITIVITY")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
+        let initial = crate::nest_config::get()
+            .mouse_sensitivity
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(1.0);
         let _ = SENS_BITS.compare_exchange(
@@ -48,15 +47,9 @@ pub fn set_mouse_sensitivity(sens: f64) {
     SENS_BITS.store(clamped.to_bits(), Ordering::Release);
 }
 
-/// Optional A/B mode (`ATRIUM_INPUT_LATCH_ONLY=1`): hold relative deltas until FrameDone.
+/// Optional A/B mode (`inputLatchOnly`): hold relative deltas until FrameDone.
 pub fn input_latch_only_vsync() -> bool {
-    static LATCH: OnceLock<bool> = OnceLock::new();
-    *LATCH.get_or_init(|| {
-        matches!(
-            std::env::var("ATRIUM_INPUT_LATCH_ONLY").as_deref(),
-            Ok("1") | Ok("true")
-        )
-    })
+    crate::nest_config::get().input_latch_only
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

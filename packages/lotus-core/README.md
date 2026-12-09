@@ -7,19 +7,11 @@ The runtime engine for Lotus desktop applications.
 * [**Step-by-Step Tutorial (Building Your First Lotus App)**](https://github.com/1Jamie/project-lotus/blob/main/TUTORIAL.md)
 * [**What's New in v0.5.0-devel & Architecture Overview**](https://github.com/1Jamie/project-lotus/blob/main/README.md#whats-new-in-v050-devel)
 * [**`@lotus-gui/dev` CLI & Packager Docs**](https://github.com/1Jamie/project-lotus/blob/main/packages/lotus-dev/README.md)
-* [**Nested external apps (Linux)**](./NEST.md) — `createExternalAppPane`, `setGameMode`, host hotkeys
+* [**Nested external apps (Linux)**](./NEST.md): `createExternalAppPane`, `setGameMode`, host hotkeys
 
 ## Upscale
 
-The primary game pane can reconstruct a smaller buffer into a larger pane with a GL 3.3 fragment port of **Snapdragon Game Super Resolution 1.0** (Qualcomm, BSD-3-Clause). It is off by default so frame-pacing measurements stay on the bilinear compose path.
-
-```bash
-# Baseline present_dt (SGSR off)
-ATRIUM_PACING_DIAG=1 atrium
-
-# Then compare. Expect roughly +0.15–0.20 ms, not a change in cadence.
-ATRIUM_UPSCALE=sgsr ATRIUM_PACING_DIAG=1 atrium
-```
+The primary game pane can reconstruct a smaller buffer into a larger pane via `setHostUpscale(...)` (supporting **SGSR 1.0**, **Petal-SR** (`mode: 'asgsr'`), **FSR1**, and **Anime4K**). It is off by default so frame-pacing measurements stay on the bilinear compose path. Configure nest diagnostics and options via `app.setNestConfig({ pacingDiag: true, ... })` (or `ATRIUM_PACING_DIAG=1 atrium` when running Atrium).
 
 Neighborhood taps use the same `u_flip_y` UV space as the existing compose shader. Same-size and downscale blits stay bilinear. HUD and Discord are never reconstructed.
 
@@ -269,136 +261,15 @@ When you call `pane.setVisible(false)` or `pane.toggleVisible()` on a docked pan
 
 ---
 
-### 4. Process-Isolated Sandboxed Panes (`sandbox: true` — Experimental, Linux Only)
+### 4. Origin-Scoped Track 2 IPC & Security Policy
 
-> **Platform & Fail-Closed Requirements:** Process-isolated sandboxing (`sandbox: true`) is **experimental** in `v0.5.x` and supported on **Linux (`x86_64`) only**. It requires a Landlock-capable Linux kernel (5.13+) and unprivileged user namespaces, and will not work inside Flatpak. If `sandbox: true` is passed on an unsupported platform, inside Flatpak, or when unprivileged user namespaces are disabled, Lotus **throws `E_SECURITY_ISOLATION_UNSUPPORTED_PLATFORM`** immediately rather than silently loading content unsandboxed.
+> **Note on Multi-Process Sandbox:** The experimental Linux `lotus-supervisor` / `lotus-engine` multi-process sandbox and WebGL broker have been archived to branch `archive/engine-sandbox` (`v0.5.0-engine-sandbox-archive`). `@lotus-gui/core` runs as a lean single-process N-API engine against stock `crates.io` Servo `0.7.0`, while keeping Track 2 origin-scoped IPC policies (`allowedChannels`, `trustedOrigins`, `ipcMain.register()` with `returns` output projection).
 
-Lotus mitigates the risk of hosting external documentation, third-party widgets, or untrusted web pages alongside your local UI by running `sandbox: true` panes inside an unprivileged child engine process (`PID_secure_engine`) managed by `lotus-supervisor`. (`secure: true` is also supported as a backwards-compatible alias).
-
-#### Quick Example: Embedding a Sandboxed Web Pane
-
-```javascript
-const { ServoWindow, LayoutBuilder, ipcMain, app } = require('@lotus-gui/core');
-const path = require('path');
-
-app.initVfs(); // Always call before warmup() so --encrypt production builds unlock the VFS
-app.warmup();
-
-// 1. Register a narrow capability method with an explicit `returns` validation contract (Track 2 IPC)
-ipcMain.register('notes.save', async (payload) => {
-    const title = typeof payload?.title === 'string' ? payload.title.slice(0, 120) : 'Untitled';
-    return {
-        saved: true,
-        noteId: `note-${Date.now()}`,
-        internalPath: '/home/user/.local/share/notes.db' // Stripped automatically: not in `returns`
-    };
-}, {
-    channel: 'notes',
-    returns: {
-        saved: 'boolean',
-        noteId: 'string'
-    }
-});
-
-// 2. Build a layout combining trusted local UI with an untrusted sandboxed web pane
-const layout = new LayoutBuilder()
-    .left('sidebar', 260, { url: 'lotus-resource://localhost/sidebar.html' })
-    .fill('docs-viewer', {
-        url: 'https://docs.example.com',
-        sandbox: true,                               // Spawns inside an unprivileged sandboxed child engine
-        allowedChannels: ['notes'],                  // Strictly grants access only to the 'notes' channel
-        trustedOrigins: ['https://docs.example.com'] // Bounds Track 2 IPC bridge to this origin
-    });
-
-const win = new ServoWindow({
-    id: 'my-workspace',
-    root: path.join(__dirname, 'ui'),
-    width: 1280,
-    height: 800,
-    autoResizeMain: false,
-    ...layout.config()
-});
-
-// You can also create a dedicated per-pane isolated sandbox dynamically at runtime:
-const runtimePane = win.createPane('untrusted-tab', {
-    url: 'https://untrusted-site.org',
-    sandbox: true,
-    isolated: true,     // Spawns its own dedicated lotus-supervisor + lotus-engine process
-    allowedChannels: [] // Zero IPC access by default
-});
-```
-
-#### Calling from the Sandboxed Webpage (`window.lotus`)
-
-When the committed origin is listed in `trustedOrigins`, Lotus injects `window.lotus` (`invoke`, `on`, `off`) into the top-level document. If the origin is **not** in `trustedOrigins` (or the code runs inside an `<iframe>`), `window.lotus` is `undefined`.
-
-```javascript
-if (window.lotus) {
-    try {
-        const res = await window.lotus.invoke('notes.save', { title: 'Meeting Notes' });
-        console.log('Saved note ID:', res.noteId);
-    } catch (err) {
-        console.error('Call rejected or channel unauthorized:', err.message);
-    }
-
-    // Listening for registered host events
-    window.lotus.on('notes.synced', (data) => {
-        console.log('Host event:', data);
-    });
-}
-```
-
-#### Multi-Layer Sandboxing Architecture
-
-When `sandbox: true` is enabled, coordinated defense layers mitigate renderer compromise:
-
-```text
-[ Node.js Host Process (PID_main) ]
-  ├── OpenGL / ANGLE Compositor (trusted pane FBOs + sandbox pane SHM; optional WebGL hole-punch)
-  ├── Host WebGL broker (process-wide GL thread; LOTUS_GPU_FD socket per sandboxed engine)
-  ├── HostIpcPolicyRouter (Track 2 Verification & Origin Derivation)
-  ├── Axum IPC Gateway (127.0.0.1:<port> - Token Auth & Rate Limiting)
-  └── NetworkBroker (Strict Anti-SSRF Proxy & Cookie Store)
-          ▲
-          │ SCM_RIGHTS Descriptors / Unix Domain Sockets
-          ▼
-[ lotus-supervisor (Stage A Setup Daemon) ]
-  └── Unprivileged Namespaces (CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC)
-          │
-          ▼ execve()
-[ lotus-engine (PID_secure_engine) ]
-  ├── Landlock ABI v1-v5 (Denies host writes; writes only to private 0o700 scratch dir)
-  ├── Stage B Seccomp BPF (SECCOMP_FILTER_FLAG_TSYNC across engine threads; kills chmod/mount/ptrace)
-  ├── Dual-Plane Sealed SHM (SoftwareRenderingContext page paint -> pixel_rw / ack_ro sealed memfd)
-  ├── WebGL broker bridge (when LOTUS_GPU_FD set) -> host GL thread (no in-jail GPU adapter)
-  ├── lotus-net-proxy (Forwards all network traffic over broker_socket to host NetworkBroker)
-  └── UserContentManager (Injected client bridge with origin & calling-realm stack inspection)
-```
-
-1. **Linux OS Namespaces (`CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWPID`, `CLONE_NEWNS`, `CLONE_NEWIPC`):**
-   The sandboxed engine runs in its own user namespace with zero Linux capabilities (`no_new_privs`), an isolated PID namespace (`PID 1`), and no direct network access; all traffic goes through the host `NetworkBroker`.
-2. **Landlock Filesystem Jailing:**
-   The supervisor applies Landlock rules denying write, create, or delete access to host directories (`/`, `/home`, `/etc`, `/var`) and writes only to a private `0o700` scratch directory (`/tmp/lotus-sandbox-XXXXXX`) that is recursively deleted when the engine exits.
-3. **Stage B Seccomp BPF Syscall Lockdown:**
-   Before parsing untrusted HTML or executing JavaScript, `lotus-engine` synchronizes a strict seccomp BPF filter across all engine threads (`SECCOMP_FILTER_FLAG_TSYNC`). Dangerous syscalls—including `SYS_fchmod`, `SYS_fchmodat`, `SYS_ptrace`, `SYS_mount`, `SYS_execve`, `SYS_unshare`, and `SYS_setns`—are denied with immediate `SIGSYS` termination.
-4. **Software page paint & sealed SHM:**
-   Sandboxed panes rasterize the main document with `SoftwareRenderingContext` and **no in-jail GPU adapter** (`/dev/dri` is not opened for paint). Finished pane pixels stream to the host window compositor via double-mapped POSIX `memfd` buffers (`0o400` read-only on the host, synchronized via lock-free atomic Seqlocks).
-5. **Host WebGL GPU broker (default on Linux):**
-   `<canvas>` WebGL is **not** executed on a GPU inside the jail. The host registers a WebGL broker socket at spawn (`LOTUS_GPU_FD`); the engine forwards `WebGLMsg` to the host GL thread on the same surfman connection as the window. By default, WebGL pixels are read back on the host, published into canvas planes, composited in the jail, then still delivered as **pane SHM** (reliable path). Set `LOTUS_DISABLE_GPU_BROKER=1` before spawn to skip the broker. Set `LOTUS_WEBGL_HOLE_PUNCH` to enable an **experimental** opaque-canvas fast path that samples host GL surfaces in the compositor (readback skipped; off by default / not for production).
-6. **Anti-SSRF NetworkBroker Egress Proxying:**
-   Because the sandboxed engine has no direct network access inside `CLONE_NEWNET`, all HTTP/HTTPS traffic goes through the host's `NetworkBroker`:
-   - **Loopback & Private Range Blocking:** Rejects private networks (RFC 1918), link-local, and loopback (`127.0.0.1` / `localhost`) by default. Consequently, **sandboxed panes cannot load a local dev server or intranet URL** unless you explicitly opt in via `app.defaultSecureConstellation.allowLocalhost = true`.
-   - **Synchronous DNS Socket Pinning:** Resolves all `A` and `AAAA` records and pins the verified IP address directly at socket creation, defeating DNS rebinding and TOCTOU attacks.
-   - **RFC 6265 Host Cookie Store:** Stores cookies on the host partitioned by `(surfaceId, topLevelSite)` with strict `HttpOnly` isolation.
-   - **Quotas & Timeouts:** Imposes a strict 64 MiB response quota, 30s connection timeouts, and strips authorization headers across cross-origin redirects.
-
-#### Track 2 Authenticated IPC, Pooling & Crash Behavior
+#### Track 2 Authenticated IPC
 
 * **Capability Gating & Output Projection (`returns`):** You explicitly declare which channels a surface may reach using `allowedChannels: ['notes']`. In `ipcMain.register(method, handler, { channel, returns })`, Lotus verifies output field types and projects the result onto `Object.create(null)`, stripping undeclared properties and prototypes (`schema` is also accepted as an alias for `returns`).
 * **Single-Use 256-Bit Tickets:** When the origin matches `trustedOrigins`, the bridge performs a constant-time handshake (`/ipc/handshake`) with a host bootstrap secret, acquiring a single-use 256-bit ticket that authenticates the WebSocket upgrade (`/ipc/secure-ws`).
 * **Calling-Realm Stack Guard:** The client-side bridge inspects invocation call-stacks and prototype lineages, immediately blocking subframes (such as same-origin or `about:srcdoc` `<iframe>` elements) with `DOMException: SecurityError` (code 18).
-* **Pooled Default vs. `isolated: true`:** By default, `sandbox: true` panes share a pooled `lotus-engine` process (`PID_secure_engine`). While cookies and IPC policies are partitioned per surface on the host, pooled panes share renderer memory and a failure domain. Pass `isolated: true` alongside `sandbox: true` to spawn a dedicated OS sandbox and engine process for a pane.
-* **Crash Behavior & Threat Model:** If a sandboxed engine crashes or is killed by Seccomp (`SIGSYS`), the host process and local UI stay up, the crashed pane stops updating, and `app.defaultSecureConstellation` emits `'crashed'` (`{ instanceId, code, sig, surfaces, isolated }`). Note that OS sandboxing mitigates renderer compromise but does not protect against Linux kernel bugs, side-channel attacks, or logic bugs in `ipcMain.register()` handlers you explicitly expose.
 
 ---
 
@@ -489,24 +360,24 @@ For contributor build instructions and Linux/Windows system prerequisites, see [
 
 ## Package Structure
 
-`@lotus-gui/core` is the **host** package. On Linux, sandboxed panes also use sibling crates `packages/lotus-engine` and `packages/lotus-supervisor` (see the [root repository structure](https://github.com/1Jamie/project-lotus/blob/main/README.md#documentation--repository-structure)).
+`@lotus-gui/core` is a single-process N-API host runtime built against stock `crates.io` `servo = "=0.7.0"` (see the [root repository structure](https://github.com/1Jamie/project-lotus/blob/main/README.md#documentation--repository-structure)).
 
 ```text
 @lotus-gui/core
 ├── src/
-│   ├── lib.rs / app.rs / window.rs   # N-API, winit loop, trusted Servo panes
+│   ├── lib.rs / window.rs            # N-API exports, WindowInstance, PaneInstance
+│   ├── app/                          # LotusApp winit loop, nest, render, commands, events
+│   ├── nest_config.rs                # Structured NestConfig (portalBusName, ipcPrefix, etc.)
+│   ├── host_upscale.rs               # Mutable SGSR / Petal-SR / FSR1 / Anime4K config
 │   ├── layout.rs                     # Dock + weighted split tree, gutters
-│   └── gl/                           # Compositor, SHM consumer, WebGL broker
-├── lotus.js / launcher.js            # JS API + sandboxed engine spawn
-├── secure_constellation.js           # Pooled / isolated engine manager
+│   └── gl/                           # Compositor, SGSR/FSR1/Anime4K/Kawase shaders
+├── lotus.js                          # Entrypoint & public exports
+├── lib/                              # ipc.js, layout.js, pane.js, window.js
 ├── lotus.d.ts                        # TypeScript definitions
-├── patches/servo-v0.7.0-webgl-broker.patch
-├── servo/                            # Servo v0.7.0 submodule (+ patch)
 ├── resources/                        # IPC bridge, scrollbar, <select> overlay UI
 └── test_apps/
     ├── test_app/
-    ├── multi_pane_test_app/
-    └── sandbox_test_app/             # Dual-track sandbox + WebGL broker showcase
+    └── multi_pane_test_app/
 ```
 
 ## License

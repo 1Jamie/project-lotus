@@ -13,7 +13,7 @@ In this tutorial, we will build a **"System Pulse" Desktop Monitor** from scratc
 3. Designing a frameless window with custom drag regions and window controls
 4. Using `invoke()` / `handle()` and `send()` / `on()` to stream OS stats from Node.js to the UI
 5. Splitting a window into multiple panes with `LayoutBuilder`
-6. Sandboxing external or untrusted content with `sandbox: true`
+6. Origin-scoped Track 2 IPC (`allowedChannels`, `trustedOrigins`, `returns`)
 7. Packaging your app into a native installer (and optionally encrypting your assets)
 
 ---
@@ -395,125 +395,19 @@ ipcMain.on('file-selected', (file) => {
 
 ---
 
-## Step 6: Sandboxing External or Untrusted Content (`sandbox: true`) *(Experimental — Linux Only)*
+## Step 6: Origin-Scoped Track 2 IPC (`allowedChannels`, `trustedOrigins`, `returns`)
 
-> **Status & Platform Requirements:** Process-isolated sandboxing (`sandbox: true`) is **experimental** in `v0.5.x` and currently supported on **Linux (`x86_64`) only**. It requires a Landlock-capable Linux kernel (5.13+) with unprivileged user namespaces enabled, and **will not work inside Flatpak** (which blocks nested user and network namespaces).
->
-> **Fail-Closed Guarantee:** If `sandbox: true` is requested on an unsupported OS (Windows/macOS), inside Flatpak, or on a host where unprivileged user namespaces are disabled (`kernel.unprivileged_userns_clone=0` or `kernel.apparmor_restrict_unprivileged_userns=1`), Lotus **throws `E_SECURITY_ISOLATION_UNSUPPORTED_PLATFORM` immediately**—it never silently downgrades or loads the page unsandboxed.
-
-What if part of your application needs to load an external documentation site, a third-party widget, or user-provided web content?
-
-Loading untrusted web content in the same process as your Node.js application exposes your host environment if the renderer is compromised. Lotus **mitigates** this risk with **Process-Isolated Sandboxed Panes** (see [Threat Model, Pooling & Crash Behavior](#threat-model-pooling--crash-behavior) below).
-
-By setting `sandbox: true` on a pane, Lotus runs that web view in an unprivileged child engine process (`PID_secure_engine`) with OS-level containment:
-* **Linux Namespaces (`CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWPID`):** The engine runs with zero capabilities (`no_new_privs`) and has no direct network access; all HTTP/HTTPS traffic goes through the host `NetworkBroker`.
-* **Landlock Filesystem Jailing:** Denies write access to host directories (`/`, `/home`, `/etc`, `/var`) and writes only to a private, mode-`0700` scratch directory (`/tmp/lotus-sandbox-XXXXXX`) that is recursively deleted when the engine exits.
-* **Seccomp Stage B BPF Lockdown:** Synchronizes a strict syscall filter (`SECCOMP_FILTER_FLAG_TSYNC`) across all engine threads before any untrusted content is parsed, denying dangerous syscalls with `SIGSYS`.
-* **Anti-SSRF Network Broker:** Outbound HTTP/HTTPS requests are proxied through the host's `NetworkBroker` with synchronous DNS socket pinning, blocking loopback (`127.0.0.1`, `::1`) and private IP ranges (RFC 1918) by default.
-* **Software page paint & sealed SHM:** Sandboxed panes rasterize the main document with `SoftwareRenderingContext` (no in-jail GPU adapter). Finished pane frames stream to the host OpenGL compositor over read-only sealed `memfd` buffers (`0o400`).
-* **Host WebGL GPU broker (default on Linux):** `<canvas>` WebGL runs on a **host** GL thread via `LOTUS_GPU_FD`—the jail never opens `/dev/dri` for WebGL. The default path still delivers the full pane over SHM. Opt out with `LOTUS_DISABLE_GPU_BROKER=1`; `LOTUS_WEBGL_HOLE_PUNCH` is an experimental compositor shortcut (off by default).
-
-### Adding a Sandboxed Web Pane
-
-When exposing host capabilities to a sandboxed pane, grant only narrow, purpose-specific actions rather than raw credentials, and declare an explicit `returns` validation contract so extra or prototype-polluted properties are stripped before reaching the renderer:
+When a pane loads a remote origin (like `https://app.example.com`) and needs access to a few specific Node handlers, Track 2 scopes `window.lotus` to `trustedOrigins`, blocks subframes/iframes, limits calls to `allowedChannels`, and validates responses with `returns` so extra or prototype-polluted properties are stripped before reaching the renderer:
 
 ```javascript
-const { ServoWindow, LayoutBuilder, ipcMain, app } = require('@lotus-gui/core');
-const path = require('path');
-
-app.initVfs(); // Always call before warmup() so --encrypt production builds unlock the VFS
-app.warmup();
-
-// 1. Register a narrow capability method with an explicit `returns` contract (Track 2 IPC)
 ipcMain.register('notes.save', async (payload) => {
     const title = typeof payload?.title === 'string' ? payload.title.slice(0, 120) : 'Untitled';
-    return {
-        saved: true,
-        noteId: `note-${Date.now()}`,
-        internalPath: '/home/user/.local/share/notes.db' // Stripped automatically: not in `returns`
-    };
+    return { saved: true, title, savedAt: Date.now() };
 }, {
     channel: 'notes',
-    returns: {
-        saved: 'boolean',
-        noteId: 'string'
-    }
+    returns: { saved: 'boolean', title: 'string', savedAt: 'number' },
 });
-
-// 2. Combine trusted local UI with an untrusted sandboxed web pane
-const layout = new LayoutBuilder()
-    .left('sidebar', 260, { url: 'lotus-resource://localhost/sidebar.html' })
-    .fill('docs-viewer', {
-        url: 'https://docs.example.com',
-        sandbox: true,                               // Spawns inside an unprivileged sandboxed child engine
-        allowedChannels: ['notes'],                  // Strictly grants access only to the 'notes' channel
-        trustedOrigins: ['https://docs.example.com'] // Bounds Track 2 IPC bridge to this origin
-    });
-
-const win = new ServoWindow({
-    id: 'workspace-window',
-    root: path.join(__dirname, 'ui'),
-    width: 1200,
-    height: 800,
-    autoResizeMain: false,
-    ...layout.config()
-});
-
-win.once('ready-to-show', () => win.show());
 ```
-
-### Calling Node from the Sandboxed Page
-
-When the committed page origin is listed in `trustedOrigins`, Lotus injects `window.lotus` (`invoke`, `on`, `off`) into the top-level document and authenticates a single-use ticket WebSocket (`/ipc/handshake` → `/ipc/secure-ws`).
-
-* **If the page navigates to an origin NOT in `trustedOrigins` (or runs inside a subframe / `<iframe>`):** `window.lotus` is `undefined` (and any cross-frame attempt to call `window.parent.lotus.invoke` throws `DOMException: SecurityError`).
-* **If the origin is trusted, but calls a method outside `allowedChannels`:** `window.lotus.invoke()` rejects with `E_CHANNEL_FORBIDDEN`.
-
-```javascript
-// Inside https://docs.example.com:
-if (window.lotus) {
-    try {
-        const res = await window.lotus.invoke('notes.save', { title: 'Meeting Notes' });
-        console.log('Saved note ID:', res.noteId); // res.internalPath is undefined (stripped by `returns`)
-    } catch (err) {
-        console.error('IPC call rejected:', err.message);
-    }
-} else {
-    // Untrusted origin or subframe: window.lotus is undefined
-}
-```
-
-### Localhost / Dev Servers & Broker Allowlisting
-
-Because `NetworkBroker` blocks loopback (`127.0.0.1`, `localhost`) and private network ranges (RFC 1918) to prevent SSRF attacks against local services, **a `sandbox: true` pane cannot load a local dev server (`http://localhost:3000`) or intranet URL by default**—the broker will reject the request with `403 Forbidden`.
-
-If you intentionally need a sandboxed pane to reach `localhost` during local development, opt in explicitly on the constellation manager before creating the pane:
-```javascript
-const { app } = require('@lotus-gui/core');
-app.defaultSecureConstellation.allowLocalhost = true;
-```
-
-### Threat Model, Pooling & Crash Behavior
-
-1. **What `sandbox: true` Mitigates vs. What Remains:**
-   Process isolation and OS sandboxing mitigate renderer memory-corruption or logic bugs by preventing direct filesystem writes, arbitrary syscall execution, **in-sandbox** GPU/driver access (WebGL GL work runs on the **host** broker; the jail still does not own `/dev/dri`), and local network scanning. They **do not** protect against Linux kernel vulnerabilities (privilege escalation in user namespaces, Landlock, or netfilter), side-channel attacks, bugs in the host WebGL broker / compositor path, or logic bugs in `ipcMain.register()` handlers that you explicitly expose via `allowedChannels`.
-2. **Pooled Engine Default vs. `isolated: true`:**
-   By default, multiple `sandbox: true` panes share a single pooled `lotus-engine` process (`PID_secure_engine`) to keep memory overhead low. While cookies and Track 2 IPC policies are partitioned per surface on the host, **pooled panes share the same renderer process memory and failure domain**. If you are loading mutually untrusted pages that must be isolated from *each other* as well as from the host, pass `isolated: true` to spawn a dedicated `lotus-supervisor` + `lotus-engine` process pair for that pane:
-   ```javascript
-   win.createPane('third-party-plugin', {
-       url: 'https://untrusted-plugin.example.org',
-       sandbox: true,
-       isolated: true, // Dedicated OS process, namespaces, and private scratch directory
-   });
-   ```
-3. **What Happens on a Crash:**
-   If a sandboxed `lotus-engine` process crashes or is killed by Seccomp (`SIGSYS`), your main Node.js process and trusted local UI panes remain unaffected. Visually, the crashed pane stops updating (retaining its last composited frame or blanking if torn down), and `app.defaultSecureConstellation` emits a `'crashed'` event listing the affected surface IDs:
-   ```javascript
-   app.defaultSecureConstellation.on('crashed', ({ instanceId, code, sig, surfaces, isolated }) => {
-       console.warn(`Sandboxed engine #${instanceId} exited (code=${code}, sig=${sig}) for:`, surfaces);
-       // You can remove and recreate the pane, or display an error banner in your host UI
-   });
-   ```
 
 ---
 
@@ -574,7 +468,20 @@ npx lotus build --target deb --encrypt
 When `--encrypt` is enabled:
 1. Lotus skips copying your `ui/` folder to disk.
 2. Instead, it encrypts every file in `ui/` using **AES-256-GCM (AEAD)** into a binary VFS blob (`LOTUS_VFS`) and shards the 32-byte master key across compiled Rust constants and native binary sections (`LOTUS_APP_S1`, `LOTUS_APP_S2`).
-3. Because we included `app.initVfs()` at the top of `main.js` in Step 2, the Rust runtime derives the key in native memory and serves `lotus-resource://` files from a 128MB byte-limited LRU cache, without the key or raw files touching the disk or the Node.js V8 heap.
+3. Because we included `app.initVfs()` at the top of `main.js` in Step 2, the Rust runtime derives the key in native memory and serves `lotus-resource://` files from a 32MB byte-limited LRU cache, without the key or raw files touching the disk or the Node.js V8 heap.
+
+---
+
+## Optional: Linux-Only Micro-Compositor & Upscalers (`lotus-nest`)
+
+If you are building a normal cross-platform desktop app like the System Pulse monitor above, you can skip this. None of this subsystem loads or uses memory unless you call it.
+
+On Linux only (`cfg(target_os = "linux")`), Lotus includes a [Smithay](https://github.com/Smithay/smithay)-based nested Wayland/Xwayland compositor (`lotus-nest`). It is meant for specialized Linux apps like micro-compositors, gaming overlays, and handheld shells:
+
+* **External Linux apps in panes:** Calling `win.createExternalAppPane(id, { command, args, ... })` starts the nested Wayland/Xwayland server on demand and composites external Wayland, Xwayland, or Flatpak windows into a pane via zero-copy DMA-BUF textures alongside your Servo UI. On non-Linux platforms it logs a warning and does nothing.
+* **Host config:** `app.setNestConfig({ ... })` and `win.setNestInputConfig({ ... })` handle portal bus names, IPC prefixes, screencast mode, and pointer/input capture without environment variable hacks.
+* **GPU upscalers:** Micro-compositors often scale lower-res games or external apps up to the display resolution, so Lotus includes SGSR, Petal-SR (mode `'asgsr'`), FSR 1.0 + RCAS, and Anime4K via `win.setHostUpscale({ mode })` (or per-pane `clientUpscale: 'sgsr'`).
+* **Nothing loaded until called:** If you never call `createExternalAppPane`, the Smithay Wayland/Xwayland server never starts and uses zero threads or sockets. If upscaling stays `'off'` (the default), no upscaler shaders or offscreen FBOs/textures are compiled or allocated, and switching away from `anime4k` or `fsr1`/RCAS frees their temporary GPU resources.
 
 ---
 

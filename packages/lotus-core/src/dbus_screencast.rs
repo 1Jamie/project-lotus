@@ -24,7 +24,6 @@ use zbus::object_server::{ObjectServer, SignalEmitter};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{connection, interface};
 
-const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.atrium";
 const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
 const SOURCE_MONITOR: u32 = 1;
 const CURSOR_HIDDEN: u32 = 1;
@@ -54,7 +53,8 @@ fn emit_screencast_state() {
         .map(|g| !g.is_empty())
         .unwrap_or(false);
     let payload = serde_json::json!({ "active": active });
-    let _ = send_host_ipc("atrium-screencast-state", payload);
+    let ch = crate::nest_config::ipc_channel("screencast-state");
+    let _ = send_host_ipc(&ch, payload);
 }
 
 pub fn set_host_callback(cb: HostIpcCallback) {
@@ -80,9 +80,8 @@ fn screencast_diag(msg: &str) {
 pub fn ensure_started(window_id: &str) {
     if !crate::app::should_own_screencast_pub() {
         screencast_diag(&format!(
-            "skip claim (should_own=false) window={window_id} OWN_SCREENCAST={:?} ATRIUM_SCREENCAST={:?} XDG_CURRENT_DESKTOP={:?}",
-            std::env::var_os("ATRIUM_OWN_SCREENCAST"),
-            std::env::var_os("ATRIUM_SCREENCAST"),
+            "skip claim (should_own=false) window={window_id} screencast_mode={:?} XDG_CURRENT_DESKTOP={:?}",
+            crate::nest_config::get().screencast_mode,
             std::env::var_os("XDG_CURRENT_DESKTOP"),
         ));
         return;
@@ -100,7 +99,7 @@ pub fn ensure_started(window_id: &str) {
         std::env::var_os("XDG_CURRENT_DESKTOP")
     ));
     match thread::Builder::new()
-        .name("atrium-dbus-screencast".into())
+        .name("lotus-dbus-screencast".into())
         .spawn(|| {
             // Multi-thread: XDP reads ScreenCast properties synchronously while
             // (re)starting. A current_thread runtime deadlocks if we also block
@@ -109,7 +108,7 @@ pub fn ensure_started(window_id: &str) {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
-                .thread_name("atrium-screencast-worker")
+                .thread_name("lotus-screencast-worker")
                 .build()
             {
                 Ok(rt) => rt,
@@ -176,15 +175,16 @@ async fn supervisor_loop() {
 }
 
 async fn run_backend_once() -> zbus::Result<()> {
+    let bus_name = crate::nest_config::portal_bus_name();
     screencast_diag("connecting session bus…");
     let _conn = connection::Builder::session()?
-        .name(BUS_NAME)?
+        .name(bus_name.as_str())?
         .serve_at(DESKTOP_PATH, ScreenCastBackend)?
         .build()
         .await?;
 
-    screencast_diag(&format!("claimed {BUS_NAME}"));
-    info!("[lotus-nest] screencast: claimed {BUS_NAME}");
+    screencast_diag(&format!("claimed {bus_name}"));
+    info!("[lotus-nest] screencast: claimed {bus_name}");
     // XDP restart is owned solely by bin/atrium (atrium_bind_xdp_screencast).
     // Dual bash+Rust try-restart storms hit systemd start-limit and leave XDP
     // without ScreenCast. Stay on the bus and answer sync property Gets.
@@ -400,7 +400,8 @@ fn emit_picker_request(request_id: &str, app_id: &str) {
             "hint": "Game + overlays (Gamescope output)"
         }]
     });
-    if !send_host_ipc("atrium-screencast-pick", payload) {
+    let ch = crate::nest_config::ipc_channel("screencast-pick");
+    if !send_host_ipc(&ch, payload) {
         screencast_diag(&format!(
             "picker IPC delivery failed id={request_id} (host callback unavailable)"
         ));

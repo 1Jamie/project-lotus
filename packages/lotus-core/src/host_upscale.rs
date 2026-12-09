@@ -1,8 +1,7 @@
-//! Mutable host upscaler / sharpen config (SGSR, FSR1, RCAS).
+//! Mutable host upscaler / sharpen config (SGSR, FSR1, RCAS, Anime4K).
 //!
-//! Startup seed comes from ATRIUM_* env (if set). Atrium may override at any time
-//! via NAPI `setHostUpscale`. Shaders are compiled lazily on the GL thread when
-//! a mode is first needed.
+//! Configured via NAPI `setHostUpscale`. Shaders are compiled lazily on the GL
+//! thread when a mode is first needed.
 
 use std::sync::Mutex;
 
@@ -345,7 +344,7 @@ static HOST_UPSCALE: Mutex<Option<HostUpscaleConfig>> = Mutex::new(None);
 fn with_cfg<R>(f: impl FnOnce(&HostUpscaleConfig) -> R) -> R {
     let mut guard = HOST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
-        *guard = Some(HostUpscaleConfig::from_env().clamp());
+        *guard = Some(HostUpscaleConfig::default().clamp());
     }
     f(guard.as_ref().unwrap())
 }

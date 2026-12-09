@@ -90,10 +90,7 @@ static PENDING: Lazy<Mutex<HashMap<u32, PendingNotify>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn diag_enabled() -> bool {
-    matches!(
-        std::env::var("ATRIUM_DBUS_DIAG").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
-    )
+    crate::nest_config::get().dbus_diag
 }
 
 fn diag(msg: impl AsRef<str>) {
@@ -162,7 +159,7 @@ fn ensure_started() {
         return;
     }
     let _ = thread::Builder::new()
-        .name("atrium-dbus-notify".into())
+        .name("lotus-dbus-notify".into())
         .spawn(|| {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -414,23 +411,26 @@ fn emit_toast(draft: &ToastDraft, dbus_id: Option<u32>) {
         return;
     }
     let payload = draft_to_payload(draft, dbus_id);
+    let ch = crate::nest_config::ipc_channel("notify");
     info!(
-        "[lotus-nest] dbus Notify → atrium-notify app={:?} summary={:?} id={:?} mode={:?}",
+        "[lotus-nest] dbus Notify → {ch} app={:?} summary={:?} id={:?} mode={:?}",
         draft.app_name, draft.summary, dbus_id, draft.mode
     );
-    enqueue_or_send("atrium-notify", payload);
+    enqueue_or_send(&ch, payload);
 }
 
 fn emit_closed(id: u32, reason: u32) {
+    let ch = crate::nest_config::ipc_channel("notify-closed");
     enqueue_or_send(
-        "atrium-notify-closed",
+        &ch,
         serde_json::json!({ "dbusId": id, "reason": reason }),
     );
 }
 
 fn emit_action(id: u32, action_key: &str) {
+    let ch = crate::nest_config::ipc_channel("notify-action");
     enqueue_or_send(
-        "atrium-notify-action",
+        &ch,
         serde_json::json!({ "dbusId": id, "action": action_key }),
     );
 }

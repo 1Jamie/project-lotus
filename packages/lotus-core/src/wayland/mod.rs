@@ -127,6 +127,7 @@ pub enum WaylandCommand {
     DismissPopupsExcept { keep_pane_id: Option<String> },
     AddPaneListener { pane_id: String, socket: ListeningSocket },
     UnregisterPane { pane_id: String },
+    SetClipboardImage(Vec<u8>),
     Shutdown,
 }
 
@@ -498,19 +499,16 @@ pub struct LotusWaylandServer {
     popup_panes: std::collections::HashMap<u32, String>,
     /// Latest `xdg_surface.set_window_geometry` per `surface_id`.
     surface_geometries: std::collections::HashMap<u32, Option<(i32, i32, u32, u32)>>,
+    /// Expired GL textures and EGLImageKHR handles queued for render-thread deletion.
+    pending_gl_cleanup: Arc<ParkingMutex<(Vec<glow::Texture>, Vec<usize>)>>,
 }
 
-/// Gamescope-style nested render size. Defaults 1920×1080; override with
-/// `ATRIUM_GAME_WIDTH` / `ATRIUM_GAME_HEIGHT`.
+/// Gamescope-style nested render size. Defaults 1920×1080; override via
+/// `NestConfig.gameWidth` / `NestConfig.gameHeight`.
 pub fn nest_game_output_size() -> (u32, u32) {
-    let w = std::env::var("ATRIUM_GAME_WIDTH")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1920);
-    let h = std::env::var("ATRIUM_GAME_HEIGHT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1080);
+    let cfg = crate::nest_config::get();
+    let w = cfg.game_width.unwrap_or(1920);
+    let h = cfg.game_height.unwrap_or(1080);
     (w.max(1), h.max(1))
 }
 
@@ -812,6 +810,7 @@ impl LotusWaylandServer {
             awaiting_present: Vec::new(),
             popup_panes: std::collections::HashMap::new(),
             surface_geometries: std::collections::HashMap::new(),
+            pending_gl_cleanup: Arc::new(ParkingMutex::new((Vec::new(), Vec::new()))),
         })
     }
 
@@ -1392,6 +1391,9 @@ impl LotusWaylandServer {
                     WaylandCommand::DismissPopupsExcept { keep_pane_id } => {
                         state.dismiss_all_grabbed_popups_except(keep_pane_id.as_deref());
                     }
+                    WaylandCommand::SetClipboardImage(png_bytes) => {
+                        state.set_clipboard_image(png_bytes);
+                    }
                     WaylandCommand::Shutdown => {
                         info!("[lotus-nest] shutting down Wayland event loop");
                         return;
@@ -1658,24 +1660,93 @@ impl LotusWaylandServer {
         socket_name
     }
 
+    pub fn queue_slot_gl_cleanup(
+        &self,
+        slot: &mut ExternalSurfaceSlot,
+        shm_tex: Option<&mut Option<glow::Texture>>,
+    ) {
+        let mut q = self.pending_gl_cleanup.lock();
+        if let Some(tex) = slot.current_texture.take() {
+            q.0.push(tex);
+        }
+        if slot.current_egl_image != 0 {
+            q.1.push(slot.current_egl_image);
+            slot.current_egl_image = 0;
+        }
+        for mut popup in slot.popups.drain(..) {
+            if let Some(tex) = popup.texture.take() {
+                q.0.push(tex);
+            }
+            if popup.egl_image != 0 {
+                q.1.push(popup.egl_image);
+                popup.egl_image = 0;
+            }
+        }
+        if let Some(shm) = shm_tex {
+            if let Some(tex) = shm.take() {
+                q.0.push(tex);
+            }
+        }
+    }
+
+    /// Delete any queued GL textures and EGLImageKHR handles on the render thread
+    /// while the window EGL/GL context is current.
+    pub fn drain_pending_gl_cleanup(&self, gl: &glow::Context) {
+        let (textures, images) = {
+            let mut q = self.pending_gl_cleanup.lock();
+            (std::mem::take(&mut q.0), std::mem::take(&mut q.1))
+        };
+        if textures.is_empty() && images.is_empty() {
+            return;
+        }
+        use glow::HasContext;
+        unsafe {
+            for tex in textures {
+                gl.delete_texture(tex);
+            }
+        }
+        for img in images {
+            if img != 0 {
+                self.importer.destroy_image(img as *mut std::ffi::c_void);
+            }
+        }
+    }
+
     pub fn unregister_pane(&self, pane_id: &str) {
         let mut is_primary = false;
+        let mut removed_reg = None;
         {
             let mut panes = self.panes.lock();
             is_primary = panes
                 .iter()
                 .any(|p| p.pane_id == pane_id && p.is_primary);
             if !is_primary {
-                panes.retain(|p| p.pane_id != pane_id);
+                if let Some(idx) = panes.iter().position(|p| p.pane_id == pane_id) {
+                    removed_reg = Some(panes.remove(idx));
+                }
             }
         }
         if is_primary {
             return;
         }
+        if let Some(reg) = removed_reg {
+            let mut slot = reg.slot.lock();
+            let mut shm = reg.shm_texture.lock();
+            self.queue_slot_gl_cleanup(&mut slot, Some(&mut shm));
+        }
         let socket_name = pane_wayland_socket_name(pane_id, false);
         let socket_path = self.runtime_dir.join(&socket_name);
         let _ = std::fs::remove_file(&socket_path);
         let _ = std::fs::remove_file(format!("{}.lock", socket_path.display()));
+        if let Ok(host_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+            let link = PathBuf::from(host_runtime).join(&socket_name);
+            let is_link = std::fs::symlink_metadata(&link)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_link {
+                let _ = std::fs::remove_file(&link);
+            }
+        }
         self.send_command(WaylandCommand::UnregisterPane {
             pane_id: pane_id.to_string(),
         });
@@ -1928,7 +1999,7 @@ impl LotusWaylandServer {
                 seqs: dropped,
             });
         }
-        if std::env::var_os("ATRIUM_MEM_DIAG").is_some() && waiting_before >= 2 {
+        if crate::nest_config::get().mem_diag && waiting_before >= 2 {
             static LAST_LATCH_LOG: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
             let now = std::time::SystemTime::now()
@@ -2055,6 +2126,7 @@ impl LotusWaylandServer {
     }
 
     pub fn pump_frames(&mut self, gl: &glow::Context) -> Vec<String> {
+        self.drain_pending_gl_cleanup(gl);
         let mut dirty_panes = Vec::new();
         let fifo = self.vsync_fifo();
         // Mailbox keeps only the latest buffer per surface. Locked vsync queues
@@ -2135,6 +2207,9 @@ impl LotusWaylandServer {
                 WaylandEvent::WindowClosed { pane_id, surface_id } => {
                     debug!("[lotus-nest] window closed on pane '{}': id={}", pane_id, surface_id);
                     self.exit_tracker.on_surface_closed(&pane_id, surface_id);
+                    self.vsync_latches.remove(&surface_id);
+                    self.surface_geometries.remove(&surface_id);
+                    self.popup_panes.retain(|_, pid| pid != &pane_id);
                 }
                 WaylandEvent::PopupConfigured {
                     pane_id,
@@ -2887,6 +2962,11 @@ impl LotusWaylandServer {
     /// Release previous buffer reference so client can reuse the swapchain image.
     pub fn release_previous_buffer(&self) {
         self.send_command(WaylandCommand::ReleasePreviousBuffer);
+    }
+
+    /// Publish PNG bytes onto the nested Wayland clipboard (`image/png`).
+    pub fn set_clipboard_image(&self, png_bytes: Vec<u8>) {
+        self.send_command(WaylandCommand::SetClipboardImage(png_bytes));
     }
 
     /// Get active X11 display number if nested Xwayland is running.

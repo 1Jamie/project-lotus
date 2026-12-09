@@ -34,10 +34,10 @@ use smithay::wayland::compositor::{
     SubsurfaceCachedState, SurfaceAttributes, SUBSURFACE_ROLE,
 };
 use smithay::wayland::selection::data_device::{
-    set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
-    ServerDndGrabHandler,
+    set_data_device_focus, set_data_device_selection, ClientDndGrabHandler, DataDeviceHandler,
+    DataDeviceState, ServerDndGrabHandler,
 };
-use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 use smithay::wayland::dmabuf::{
     DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
 };
@@ -335,6 +335,8 @@ pub struct LotusWaylandState {
     /// Last pointer location delivered to the primary/game surface (nest logical).
     /// Used to re-enter after F12 instead of warping to output center.
     pub last_primary_pointer_pos: Option<Point<f64, Logical>>,
+    /// Compositor-owned PNG bytes offered on `wl_data_device` clipboard (`image/png`).
+    pub clipboard_png: Option<Arc<Vec<u8>>>,
 }
 
 /// CLOCK_MONOTONIC timestamp for wp_presentation (clk_id = 1).
@@ -547,7 +549,19 @@ impl LotusWaylandState {
             host_game_mode: false,
             last_emitted_pointer_lock: false,
             last_primary_pointer_pos: None,
+            clipboard_png: None,
         }
+    }
+
+    /// Publish PNG bytes onto the nested Wayland clipboard (`image/png`).
+    pub fn set_clipboard_image(&mut self, png_bytes: Vec<u8>) {
+        self.clipboard_png = Some(Arc::new(png_bytes));
+        set_data_device_selection(
+            &self.display_handle,
+            &self.seat,
+            vec!["image/png".to_string()],
+            (),
+        );
     }
 
     pub fn take_pending_acquire(
@@ -3475,6 +3489,25 @@ delegate_seat!(LotusWaylandState);
 
 impl SelectionHandler for LotusWaylandState {
     type SelectionUserData = ();
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &Self::SelectionUserData,
+    ) {
+        if ty == SelectionTarget::Clipboard && mime_type == "image/png" {
+            if let Some(bytes) = self.clipboard_png.clone() {
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let mut file = std::fs::File::from(fd);
+                    let _ = file.write_all(&bytes);
+                });
+            }
+        }
+    }
 }
 impl ClientDndGrabHandler for LotusWaylandState {}
 impl ServerDndGrabHandler for LotusWaylandState {}

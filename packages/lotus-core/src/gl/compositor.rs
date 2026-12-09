@@ -43,15 +43,6 @@ pub fn ensure_textures(instance: &mut WindowInstance, active_w: u32, active_h: u
             }
             instance.scene_tex_size = Some(current_safe_size);
         }
-
-        if instance.comp_tex_size != Some(current_safe_size) {
-            if let Some(tex) = instance.comp_tex {
-                instance.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                instance.gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, active_w as i32, active_h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-                instance.gl.bind_texture(glow::TEXTURE_2D, None);
-                instance.comp_tex_size = Some(current_safe_size);
-            }
-        }
     }
 }
 
@@ -1142,12 +1133,6 @@ pub fn composite_panes_to_scene(
     let remotes_with_new_frames = Vec::new();
     let cover_ready_panes = Vec::new();
 
-    // Experimental hole-punch only — never run punch bookkeeping on the reliable path.
-    #[cfg(target_os = "linux")]
-    let hole_punch = crate::gl::webgl_broker::experimental_hole_punch_enabled();
-    #[cfg(target_os = "linux")]
-    let mut hole_punch_panes: Vec<(String, i32, i32, i32, i32, u64)> = Vec::new();
-
     unsafe {
         // Defensive: never let a prior remote upload leave UNPACK_* set for Servo/WebRender.
         instance.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
@@ -1190,11 +1175,17 @@ pub fn composite_panes_to_scene(
             if need {
                 instance.ensure_host_upscale_shaders();
             }
-            // Advance A-SGSR temporal noise once per host composite frame.
+            // Advance Petal-SR temporal noise once per host composite frame.
             if cfg.mode == crate::window::HostUpscale::Asgsr {
                 let _ = asgsr_bump_frame_idx();
             }
         }
+
+        #[cfg(target_os = "linux")]
+        let mut active_capture = {
+            instance.nest_capture_queue.poll_in_flight(&instance.gl);
+            instance.nest_capture_queue.begin_frame(active_w, active_h)
+        };
 
         let mut sorted_ids: Vec<_> = instance.panes.keys().cloned().collect();
         sorted_ids.sort_by_key(|id| {
@@ -1243,10 +1234,11 @@ pub fn composite_panes_to_scene(
                 },
             }
 
-            let (layout_px, layout_py, layout_pw, layout_ph, backdrop_blur, plan) = {
+            let (pane_z_index, layout_px, layout_py, layout_pw, layout_ph, backdrop_blur, plan) = {
                 let Some(pane) = instance.panes.get(&id) else {
                     continue;
                 };
+                let pane_z_index = pane.z_index;
                 let backdrop_blur = pane.backdrop_blur;
                 let composite_visible = instance
                     .staged_layout
@@ -1356,17 +1348,7 @@ pub fn composite_panes_to_scene(
                         DrawPlan::Skip
                     }
                 } else if pane.is_remote {
-                    if pane.under_crash_cover {
-                        DrawPlan::Skip
-                    } else if let Some(tex) = pane
-                        .remote_consumer
-                        .as_ref()
-                        .and_then(|c| c.get_texture())
-                    {
-                        DrawPlan::Remote { tex }
-                    } else {
-                        DrawPlan::Skip
-                    }
+                    DrawPlan::Skip
                 } else {
                     let is_locked = is_transaction_pending && !transaction_complete;
                     let is_hiding = pending_hides.contains(&pane.id);
@@ -1409,17 +1391,7 @@ pub fn composite_panes_to_scene(
 
                 #[cfg(not(target_os = "linux"))]
                 let plan = if pane.is_remote {
-                    if pane.under_crash_cover {
-                        DrawPlan::Skip
-                    } else if let Some(tex) = pane
-                        .remote_consumer
-                        .as_ref()
-                        .and_then(|c| c.get_texture())
-                    {
-                        DrawPlan::Remote { tex }
-                    } else {
-                        DrawPlan::Skip
-                    }
+                    DrawPlan::Skip
                 } else {
                     let is_locked = is_transaction_pending && !transaction_complete;
                     let is_hiding = pending_hides.contains(&pane.id);
@@ -1453,8 +1425,28 @@ pub fn composite_panes_to_scene(
                         DrawPlan::Skip
                     }
                 };
-                (layout_px, layout_py, layout_pw, layout_ph, backdrop_blur, plan)
+                (pane_z_index, layout_px, layout_py, layout_pw, layout_ph, backdrop_blur, plan)
             };
+
+            #[cfg(target_os = "linux")]
+            if let (Some(ref mut cap), Some(sfbo)) = (active_capture.as_mut(), instance.scene_fbo) {
+                if pane_z_index >= 100
+                    && cap.want_game
+                    && !cap.has_captured(crate::gl::nest_capture::CaptureLayer::Game)
+                {
+                    cap.capture_layer(&instance.gl, sfbo, crate::gl::nest_capture::CaptureLayer::Game);
+                }
+                if pane_z_index >= 280
+                    && cap.want_game_hud
+                    && !cap.has_captured(crate::gl::nest_capture::CaptureLayer::GameHud)
+                {
+                    cap.capture_layer(
+                        &instance.gl,
+                        sfbo,
+                        crate::gl::nest_capture::CaptureLayer::GameHud,
+                    );
+                }
+            }
 
             match plan {
                 DrawPlan::Skip => {}
@@ -1481,24 +1473,6 @@ pub fn composite_panes_to_scene(
                         scale_factor,
                         1,
                     );
-                    #[cfg(target_os = "linux")]
-                    if hole_punch {
-                        let shm_seq = instance
-                            .panes
-                            .get(&id)
-                            .and_then(|p| p.remote_consumer.as_ref())
-                            .map(|c| c.last_rendered_seq)
-                            .unwrap_or(0);
-                        crate::gl::webgl_broker::note_pane_shm_seq(&id, shm_seq);
-                        hole_punch_panes.push((
-                            id.clone(),
-                            layout_px,
-                            layout_py,
-                            layout_pw,
-                            layout_ph,
-                            shm_seq,
-                        ));
-                    }
                 }
                 DrawPlan::LocalFreeze { tex } => {
                     maybe_draw_pane_backdrop_blur(
@@ -1747,6 +1721,18 @@ pub fn composite_panes_to_scene(
                         sharpen,
                     );
                     if is_primary {
+                        #[cfg(target_os = "linux")]
+                        if let (Some(ref mut cap), Some(sfbo)) =
+                            (active_capture.as_mut(), instance.scene_fbo)
+                        {
+                            if cap.want_game {
+                                cap.capture_layer(
+                                    &instance.gl,
+                                    sfbo,
+                                    crate::gl::nest_capture::CaptureLayer::Game,
+                                );
+                            }
+                        }
                         let comp_vs = instance.comp_vs;
                         let comp_vao = instance.comp_vao;
                         let scene_fbo = instance.scene_fbo;
@@ -1802,6 +1788,28 @@ pub fn composite_panes_to_scene(
             }
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(mut cap) = active_capture.take() {
+            if let Some(sfbo) = instance.scene_fbo {
+                if cap.want_game && !cap.has_captured(crate::gl::nest_capture::CaptureLayer::Game) {
+                    cap.capture_layer(&instance.gl, sfbo, crate::gl::nest_capture::CaptureLayer::Game);
+                }
+                if cap.want_game_hud
+                    && !cap.has_captured(crate::gl::nest_capture::CaptureLayer::GameHud)
+                {
+                    cap.capture_layer(
+                        &instance.gl,
+                        sfbo,
+                        crate::gl::nest_capture::CaptureLayer::GameHud,
+                    );
+                }
+                if cap.want_full {
+                    cap.capture_layer(&instance.gl, sfbo, crate::gl::nest_capture::CaptureLayer::Full);
+                }
+            }
+            instance.nest_capture_queue.finish_frame(&instance.gl, cap);
+        }
+
         instance.gl.color_mask(true, true, true, true);
         instance.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
         instance.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
@@ -1813,49 +1821,6 @@ pub fn composite_panes_to_scene(
             mark_vsync_sample_fence(&instance.gl);
         }
         instance.gl.flush();
-    }
-
-    // EXPERIMENTAL: SurfaceTexture quads on top of remote SHM (opt-in env only).
-    #[cfg(target_os = "linux")]
-    if hole_punch {
-        for (pane_id, px, py, pw, ph, shm_seq) in hole_punch_panes {
-            let _ = crate::gl::webgl_broker::draw_hole_punch_quads_for_pane(
-                instance.rendering_context.as_ref(),
-                &pane_id,
-                shm_seq,
-                |gl_tex, _tw, _th, rx, ry, rw, rh| {
-                    let Some(nz) = std::num::NonZeroU32::new(gl_tex) else {
-                        return;
-                    };
-                    let (qx, qy, qw, qh) = if rw > 0 && rh > 0 {
-                        let qx = px + rx;
-                        let qy = py + (ph - ry - rh);
-                        let left = qx.max(px);
-                        let right = (qx + rw).min(px + pw);
-                        let bottom = qy.max(py);
-                        let top = (qy + rh).min(py + ph);
-                        let cw = right - left;
-                        let ch = top - bottom;
-                        if cw <= 0 || ch <= 0 {
-                            return;
-                        }
-                        (left, bottom, cw, ch)
-                    } else {
-                        (px, py, pw, ph)
-                    };
-                    draw_pane_texture(
-                        instance,
-                        glow::NativeTexture(nz),
-                        qx,
-                        qy,
-                        qw,
-                        qh,
-                        scale_factor,
-                        0,
-                    );
-                },
-            );
-        }
     }
 
     CompositeRemoteResult {
@@ -1964,7 +1929,7 @@ pub fn wait_retired_sample_fence(gl: &glow::Context) -> bool {
 /// - Fixed desktop: eglSwapInterval(1) — compositor FIFO.
 /// - Fixed gamescope: interval 0 (Xwayland cannot FIFO) + absolute-deadline
 ///   software FIFO phase-locked via DRM vblank UST (wp_presentation equivalent).
-pub fn atrium_host_present(instance: &WindowInstance) -> bool {
+pub fn nest_host_present(instance: &WindowInstance) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::sync::Mutex;
@@ -1983,7 +1948,7 @@ pub fn atrium_host_present(instance: &WindowInstance) -> bool {
         let mhz = instance.refresh_rate_millihertz.max(1);
         let period_ns = 1_000_000_000_000u64 / mhz as u64;
         let period_ms = period_ns as f32 / 1_000_000.0;
-        let pacing_diag = std::env::var_os("ATRIUM_PACING_DIAG").is_some();
+        let pacing_diag = crate::nest_config::get().pacing_diag;
         let soft_fifo = crate::pacing::fixed_software_fifo(instance);
 
         if crate::pacing::host_should_skip_blocking_present(instance) {
@@ -2196,7 +2161,7 @@ pub fn blit_scene_to_window(
     scale_factor: f32,
 ) -> bool {
     #[cfg(target_os = "linux")]
-    let blit_t0 = std::env::var_os("ATRIUM_PACING_DIAG").map(|_| std::time::Instant::now());
+    let blit_t0 = if crate::nest_config::get().pacing_diag { Some(std::time::Instant::now()) } else { None };
     unsafe {
         draw_scene_to_backbuffer(instance, live_w, live_h, scale_factor);
 
@@ -2208,7 +2173,7 @@ pub fn blit_scene_to_window(
         }
         // One swap per SoftFifo/VRR present. A duplicate "mailbox seal" swap made
         // gamescope report 2× rate (60→120) while atrium still showed 60fps.
-        atrium_host_present(instance)
+        nest_host_present(instance)
     }
 }
 

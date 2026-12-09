@@ -98,9 +98,7 @@ fn pacing_override() -> Option<PacingPolicy> {
         2 => return Some(PacingPolicy::FixedVsyncLocked),
         _ => {}
     }
-    let Ok(v) = std::env::var("ATRIUM_PACING") else {
-        return None;
-    };
+    let v = crate::nest_config::get().pacing_mode?;
     match v.to_ascii_lowercase().as_str() {
         "vrr" | "mailbox" | "0" => Some(PacingPolicy::VrrPassthrough),
         "fixed" | "vsync" | "1" => Some(PacingPolicy::FixedVsyncLocked),
@@ -164,7 +162,7 @@ fn output_vrr_enabled() -> Option<bool> {
 
     if !VRR_THREAD_STARTED.swap(true, Ordering::AcqRel) {
         let _ = std::thread::Builder::new()
-            .name("atrium-vrr-probe".into())
+            .name("lotus-vrr-probe".into())
             .spawn(move || {
                 let mut prev = VRR_CACHE.load(Ordering::Acquire);
                 loop {
@@ -1242,13 +1240,7 @@ pub fn activity_label(activity: PresentActivity) -> &'static str {
 
 #[cfg(target_os = "linux")]
 pub fn jit_frame_done_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("ATRIUM_JIT_FRAMEDONE").as_deref(),
-            Ok("0") | Ok("false")
-        )
-    })
+    crate::nest_config::get().jit_framedone.unwrap_or(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -1446,8 +1438,7 @@ static INPUT_DIAG_LAST_LOG_NS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 pub fn input_diag_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("ATRIUM_INPUT_DIAG").is_some())
+    crate::nest_config::get().input_diag
 }
 
 #[cfg(target_os = "linux")]

@@ -18,6 +18,7 @@ pub mod vfs;
 pub mod layout;
 pub mod overlay_resize;
 pub mod window;
+pub mod nest_config;
 pub mod host_upscale;
 pub mod server;
 pub mod delegate;
@@ -56,50 +57,6 @@ pub use window::{
     PaneInstance, WindowInstance,
     map_winit_modifiers, map_winit_key, map_winit_code,
 };
-
-/// Ensure the process-wide host WebGL GL thread is running.
-#[cfg(target_os = "linux")]
-#[napi(js_name = "ensureWebglBroker")]
-pub fn ensure_webgl_broker() -> napi::Result<()> {
-    crate::gl::webgl_broker::ensure_webgl_broker()
-        .map_err(|e| napi::Error::from_reason(e))
-}
-
-#[cfg(not(target_os = "linux"))]
-#[napi(js_name = "ensureWebglBroker")]
-pub fn ensure_webgl_broker() -> napi::Result<()> {
-    Err(napi::Error::from_reason("WebGL broker is only supported on Linux"))
-}
-
-/// Register the host end of the GPU `socketpair` (from [`create_gpu_socket_pair`]) and start the feeder thread.
-/// Optional `pane_id` scopes the GPU feeder (and experimental hole-punch) to that host pane.
-#[cfg(target_os = "linux")]
-#[napi(js_name = "registerGpuWebglBroker")]
-pub fn register_gpu_webgl_broker(fd: i32, pane_id: Option<String>) -> napi::Result<()> {
-    crate::gl::webgl_broker::register_gpu_fd(fd, pane_id)
-        .map_err(|e| napi::Error::from_reason(e))
-}
-
-#[cfg(not(target_os = "linux"))]
-#[napi(js_name = "registerGpuWebglBroker")]
-pub fn register_gpu_webgl_broker(_fd: i32, _pane_id: Option<String>) -> napi::Result<()> {
-    Err(napi::Error::from_reason("WebGL broker is only supported on Linux"))
-}
-
-/// Bind a previously registered GPU feeder to a host pane (prewarm → first surface).
-#[cfg(target_os = "linux")]
-#[napi(js_name = "associateGpuWebglBrokerPane")]
-pub fn associate_gpu_webgl_broker_pane(fd: i32, pane_id: String) -> napi::Result<()> {
-    crate::gl::webgl_broker::associate_feeder_pane(fd, &pane_id);
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-#[napi(js_name = "associateGpuWebglBrokerPane")]
-pub fn associate_gpu_webgl_broker_pane(_fd: i32, _pane_id: String) -> napi::Result<()> {
-    Err(napi::Error::from_reason("WebGL broker is only supported on Linux"))
-}
-
 
 #[napi(object)]
 pub struct NestedWaylandInfo {
@@ -615,9 +572,9 @@ impl WindowHandle {
         }
     }
 
-    /// Apply runtime Atrium input config (touchNative, touchDebounceMs, touchRotation, evdevMouse, mouseSensitivity).
+    /// Apply runtime nest input config (touchNative, touchDebounceMs, touchRotation, evdevMouse, mouseSensitivity).
     #[napi]
-    pub fn set_atrium_input_config(&self, config_json: String) {
+    pub fn set_nest_input_config(&self, config_json: String) {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = config_json;
@@ -625,11 +582,45 @@ impl WindowHandle {
         }
         #[cfg(target_os = "linux")]
         if let Some(proxy) = EVENT_LOOP_PROXY.get() {
-            let _ = proxy.send_event(EngineCommand::SetAtriumInputConfig {
+            let _ = proxy.send_event(EngineCommand::SetNestInputConfig {
                 window_id: self.id.clone(),
                 config_json,
             });
         }
+    }
+
+    /// Push PNG bytes onto the nested Wayland clipboard (`image/png`).
+    #[napi]
+    pub fn set_nest_clipboard_image(&self, png_data: napi::bindgen_prelude::Buffer) {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = png_data;
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(proxy) = EVENT_LOOP_PROXY.get() {
+            let _ = proxy.send_event(EngineCommand::SetNestClipboardImage {
+                window_id: self.id.clone(),
+                png_bytes: png_data.to_vec(),
+            });
+        }
+    }
+
+    /// Asynchronously capture `game`, `game-hud`, and/or `full` compositor layers via PBO readback.
+    #[napi]
+    pub fn capture_nest_frame(
+        &self,
+        layers: Vec<String>,
+    ) -> napi::bindgen_prelude::AsyncTask<CaptureNestFrameTask> {
+        let want_game = layers.iter().any(|l| l == "game");
+        let want_game_hud = layers.iter().any(|l| l == "game-hud");
+        let want_full = layers.is_empty() || layers.iter().any(|l| l == "full");
+        napi::bindgen_prelude::AsyncTask::new(CaptureNestFrameTask {
+            window_id: self.id.clone(),
+            want_game,
+            want_game_hud,
+            want_full,
+        })
     }
 
     /// Apply runtime frame pacing override ("auto" | "vrr" | "fixed").
@@ -1236,7 +1227,7 @@ impl App {
             _start_time: start_time,
             window_start_times: HashMap::new(),
             vfs: None,
-            resource_cache: ByteLimitedLruCache::new(128 * 1024 * 1024), // 128MB limit
+            resource_cache: ByteLimitedLruCache::new(32 * 1024 * 1024), // 32MB handheld-friendly limit
         }));
         APP_STATE.set(app_state.clone()).ok();
 
@@ -1427,266 +1418,12 @@ pub fn resolve_screencast_pick(_request_id: String, _accepted: bool) -> bool {
 // REMOTE PANE SHARED MEMORY ALLOCATION
 // ------------------------------------------------------------------
 
-#[napi(object)]
-pub struct ShmPlaneAllocation {
-    pub pixel_rw_fd: i32,
-    pub pixel_ro_fd: i32,
-    pub ack_rw_fd: i32,
-    pub ack_ro_fd: i32,
-    pub rw_fd: i32,
-    pub ro_fd: i32,
-    pub total_size: i64,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[cfg(target_os = "linux")]
+/// Configure nest / portal / IPC primitives from structured JSON.
 #[napi]
-pub fn allocate_remote_pane_shm(name: String, width: u32, height: u32) -> napi::Result<ShmPlaneAllocation> {
-    let geom = lotus_supervisor::shm::calculate_shm_geometry(width, height)
-        .map_err(|e| napi::Error::from_reason(format!("Invalid SHM geometry: {}", e)))?;
-    let total_size = 256 + geom.total_pixel_bytes;
-    let pixel_plane = lotus_supervisor::shm::SealedMemfdPlane::new(&format!("{}_pixel", name), total_size)
-        .map_err(|e| napi::Error::from_reason(format!("Failed to create SealedMemfdPlane for pixels: {}", e)))?;
-    let ack_plane = lotus_supervisor::shm::SealedMemfdPlane::new(&format!("{}_ack", name), 64)
-        .map_err(|e| napi::Error::from_reason(format!("Failed to create SealedMemfdPlane for ack: {}", e)))?;
-
-    // Initialize ConsumerAckHeader before dropping SealedMemfdPlane
-    unsafe {
-        let ack_hdr = &mut *(ack_plane.rw_ptr as *mut lotus_supervisor::shm::ConsumerAckHeader);
-        ack_hdr.consumer_gen_id.store(1, std::sync::atomic::Ordering::Relaxed);
-        ack_hdr.claimed_generation.store(0, std::sync::atomic::Ordering::Relaxed);
-        ack_hdr.claimed_seq.store(0, std::sync::atomic::Ordering::Relaxed);
-        ack_hdr.free_seq.store(0, std::sync::atomic::Ordering::Relaxed);
-        ack_hdr.claimed_slot.store(lotus_supervisor::shm::CLAIM_UNCLAIMED, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    // Duplicate descriptors so dropping plane doesn't close them prematurely
-    let pixel_rw_fd = unsafe { libc::dup(pixel_plane.rw_fd) };
-    let pixel_ro_fd = unsafe { libc::dup(pixel_plane.ro_fd) };
-    let ack_rw_fd = unsafe { libc::dup(ack_plane.rw_fd) };
-    let ack_ro_fd = unsafe { libc::dup(ack_plane.ro_fd) };
-    if pixel_rw_fd < 0 || pixel_ro_fd < 0 || ack_rw_fd < 0 || ack_ro_fd < 0 {
-        return Err(napi::Error::from_reason("dup failed"));
-    }
-
-    Ok(ShmPlaneAllocation {
-        pixel_rw_fd,
-        pixel_ro_fd,
-        ack_rw_fd,
-        ack_ro_fd,
-        rw_fd: pixel_rw_fd,
-        ro_fd: pixel_ro_fd,
-        total_size: total_size as i64,
-        width,
-        height,
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-#[napi]
-pub fn allocate_remote_pane_shm(
-    _name: String,
-    _width: u32,
-    _height: u32,
-) -> napi::Result<ShmPlaneAllocation> {
-    Err(napi::Error::from_reason(
-        "sandboxed remote panes are only supported on Linux",
-    ))
-}
-
-/// Synchronously sanitize both the producer control header and consumer ack header
-/// of a remote pane SHM allocation before spawning a successor engine. This guarantees
-/// that no stale `STATE_READY` frames or non-zero `pub_seq` from a dead engine
-/// can be consumed by the host compositor during crash recovery.
-#[cfg(target_os = "linux")]
-#[napi]
-pub fn reset_remote_pane_shm(pixel_rw_fd: i32, ack_rw_fd: i32) -> napi::Result<()> {
-    if pixel_rw_fd >= 0 {
-        let map_len = std::mem::size_of::<lotus_supervisor::shm::ProducerControlHeader>();
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                pixel_rw_fd,
-                0,
-            )
-        };
-        if ptr != libc::MAP_FAILED && !ptr.is_null() {
-            unsafe {
-                let prod_hdr = &mut *(ptr as *mut lotus_supervisor::shm::ProducerControlHeader);
-                prod_hdr.pub_seq.store(0, std::sync::atomic::Ordering::SeqCst);
-                prod_hdr.prod_resize_gen.store(1, std::sync::atomic::Ordering::SeqCst);
-                prod_hdr.active_slots = 3;
-                for slot in &prod_hdr.slots {
-                    slot.state.store(lotus_supervisor::shm::STATE_FREE, std::sync::atomic::Ordering::SeqCst);
-                    slot.pub_seq.store(0, std::sync::atomic::Ordering::SeqCst);
-                    slot.generation.store(0, std::sync::atomic::Ordering::SeqCst);
-                    slot.width.store(0, std::sync::atomic::Ordering::SeqCst);
-                    slot.height.store(0, std::sync::atomic::Ordering::SeqCst);
-                    slot.stride.store(0, std::sync::atomic::Ordering::SeqCst);
-                }
-                libc::munmap(ptr, map_len);
-            }
-        }
-    }
-
-    if ack_rw_fd >= 0 {
-        let map_len = std::mem::size_of::<lotus_supervisor::shm::ConsumerAckHeader>();
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                ack_rw_fd,
-                0,
-            )
-        };
-        if ptr != libc::MAP_FAILED && !ptr.is_null() {
-            unsafe {
-                let ack_hdr = &mut *(ptr as *mut lotus_supervisor::shm::ConsumerAckHeader);
-                ack_hdr.claimed_generation.store(0, std::sync::atomic::Ordering::SeqCst);
-                ack_hdr.claimed_seq.store(0, std::sync::atomic::Ordering::SeqCst);
-                ack_hdr.free_seq.store(0, std::sync::atomic::Ordering::SeqCst);
-                ack_hdr.claimed_slot.store(
-                    lotus_supervisor::shm::CLAIM_UNCLAIMED,
-                    std::sync::atomic::Ordering::SeqCst,
-                );
-                libc::munmap(ptr, map_len);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-#[napi]
-pub fn reset_remote_pane_shm(_pixel_rw_fd: i32, _ack_rw_fd: i32) -> napi::Result<()> {
-    Err(napi::Error::from_reason(
-        "sandboxed remote panes are only supported on Linux",
-    ))
-}
-
-#[napi(object)]
-pub struct ControlSocketPair {
-    pub host_fd: i32,
-    pub child_fd: i32,
-}
-
-#[napi(object)]
-pub struct GpuSocketPair {
-    pub host_fd: i32,
-    pub child_fd: i32,
-}
-
-#[cfg(target_os = "linux")]
-#[napi]
-pub fn create_control_socket_pair() -> napi::Result<ControlSocketPair> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
-        let err = unsafe { *libc::__errno_location() };
-        return Err(napi::Error::from_reason(format!("socketpair failed: errno {}", err)));
-    }
-    Ok(ControlSocketPair {
-        host_fd: fds[0],
-        child_fd: fds[1],
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-#[napi]
-pub fn create_control_socket_pair() -> napi::Result<ControlSocketPair> {
-    Err(napi::Error::from_reason(
-        "sandbox control sockets are only supported on Linux",
-    ))
-}
-
-#[cfg(target_os = "linux")]
-#[napi]
-pub fn create_gpu_socket_pair() -> napi::Result<GpuSocketPair> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
-        let err = unsafe { *libc::__errno_location() };
-        return Err(napi::Error::from_reason(format!("socketpair (gpu) failed: errno {}", err)));
-    }
-    Ok(GpuSocketPair {
-        host_fd: fds[0],
-        child_fd: fds[1],
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-#[napi]
-pub fn create_gpu_socket_pair() -> napi::Result<GpuSocketPair> {
-    Err(napi::Error::from_reason(
-        "GPU broker sockets are only supported on Linux",
-    ))
-}
-
-#[cfg(target_os = "linux")]
-#[napi]
-pub fn send_fds_over_socket(socket_fd: i32, fds_to_send: Vec<i32>, payload: String) -> napi::Result<()> {
-    if fds_to_send.is_empty() {
-        let bytes = payload.as_bytes();
-        let ret = unsafe { libc::send(socket_fd, bytes.as_ptr() as *const _, bytes.len(), 0) };
-        if ret < 0 {
-            let err = unsafe { *libc::__errno_location() };
-            return Err(napi::Error::from_reason(format!("send failed: errno {}", err)));
-        }
-        return Ok(());
-    }
-
-    let payload_bytes = payload.as_bytes();
-    let mut iov = libc::iovec {
-        iov_base: payload_bytes.as_ptr() as *mut libc::c_void,
-        iov_len: payload_bytes.len(),
-    };
-
-    let fds_bytes_len = std::mem::size_of::<i32>() * fds_to_send.len();
-    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes_len as u32) as usize };
-    let mut cmsg_buf = vec![0u8; cmsg_space];
-
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = cmsg_space;
-
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(napi::Error::from_reason("CMSG_FIRSTHDR returned null"));
-        }
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes_len as u32) as usize;
-        let data_ptr = libc::CMSG_DATA(cmsg) as *mut i32;
-        std::ptr::copy_nonoverlapping(fds_to_send.as_ptr(), data_ptr, fds_to_send.len());
-    }
-
-    let ret = unsafe { libc::sendmsg(socket_fd, &msg, 0) };
-    if ret < 0 {
-        let err = unsafe { *libc::__errno_location() };
-        return Err(napi::Error::from_reason(format!("sendmsg with SCM_RIGHTS failed: errno {}", err)));
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-#[napi]
-pub fn send_fds_over_socket(
-    _socket_fd: i32,
-    _fds_to_send: Vec<i32>,
-    _payload: String,
-) -> napi::Result<()> {
-    Err(napi::Error::from_reason(
-        "SCM_RIGHTS FD passing is only supported on Linux",
-    ))
+pub fn set_nest_config(config_json: String) -> napi::Result<()> {
+    crate::nest_config::update_from_json(&config_json)
+        .map(|_| ())
+        .map_err(|e| napi::Error::from_reason(e))
 }
 
 #[napi]
@@ -1715,6 +1452,75 @@ pub fn register_surface_policy(
     }
     security_state.register_surface(policy);
     Ok(())
+}
+
+#[napi(object)]
+pub struct CapturedNestFrameJs {
+    pub width: u32,
+    pub height: u32,
+    pub game: Option<napi::bindgen_prelude::Buffer>,
+    pub game_hud: Option<napi::bindgen_prelude::Buffer>,
+    pub full: Option<napi::bindgen_prelude::Buffer>,
+}
+
+pub struct CaptureNestFrameTask {
+    pub window_id: String,
+    pub want_game: bool,
+    pub want_game_hud: bool,
+    pub want_full: bool,
+}
+
+#[napi]
+impl napi::Task for CaptureNestFrameTask {
+    #[cfg(target_os = "linux")]
+    type Output = crate::gl::nest_capture::CapturedNestFrame;
+    #[cfg(not(target_os = "linux"))]
+    type Output = ();
+    type JsValue = CapturedNestFrameJs;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(napi::Error::from_reason(
+                "captureNestFrame is only supported on Linux",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let proxy = EVENT_LOOP_PROXY
+                .get()
+                .ok_or_else(|| napi::Error::from_reason("captureNestFrame: event loop not started"))?;
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            proxy
+                .send_event(EngineCommand::CaptureNestFrame {
+                    window_id: self.window_id.clone(),
+                    want_game: self.want_game,
+                    want_game_hud: self.want_game_hud,
+                    want_full: self.want_full,
+                    tx,
+                })
+                .map_err(|_| napi::Error::from_reason("captureNestFrame: event loop closed"))?;
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|_| napi::Error::from_reason("captureNestFrame: timed out waiting for frame"))?
+                .map_err(napi::Error::from_reason)
+        }
+    }
+
+    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = output;
+            unreachable!()
+        }
+        #[cfg(target_os = "linux")]
+        Ok(CapturedNestFrameJs {
+            width: output.width,
+            height: output.height,
+            game: output.game.map(napi::bindgen_prelude::Buffer::from),
+            game_hud: output.game_hud.map(napi::bindgen_prelude::Buffer::from),
+            full: output.full.map(napi::bindgen_prelude::Buffer::from),
+        })
+    }
 }
 
 #[napi]

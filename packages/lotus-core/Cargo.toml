@@ -49,16 +49,9 @@ http = "1.4.0"
 window-vibrancy = "0.5"
 dark-light = "1.0"
 
-# Servo must use one canonical crates.io source for all targets (Cargo requirement).
-# Linux builds redirect it to the patched submodule via [patch.crates-io] (injected by
-# scripts/apply-servo-patch.sh). Windows/other hosts stay on stock crates.io 0.7.0.
+# Servo uses stock crates.io 0.7.0 across all targets (Linux, Windows, macOS).
 [target.'cfg(target_os = "linux")'.dependencies]
-lotus-supervisor = { path = "../lotus-supervisor" }
 servo = { version = "=0.7.0", default-features = false, features = ["js_jit", "clipboard", "webcrypto", "webgl", "media-gstreamer"] }
-webgl = { package = "servo-webgl", path = "servo/components/webgl" }
-servo_canvas_traits = { package = "servo-canvas-traits", path = "servo/components/shared/canvas" }
-servo_base = { package = "servo-base", path = "servo/components/shared/base" }
-paint_api = { package = "servo-paint-api", path = "servo/components/shared/paint" }
 parking_lot = "0.12"
 rustc-hash = "2"
 winit = { version = "0.30", features = ["x11", "wayland"] }
@@ -101,13 +94,5 @@ codegen-units = 16
 
 # Game Mode: smithay's SHM drop-thread LazyLock unwrap()'d on EAGAIN and killed
 # the nested compositor (navy host, dead Discord/game). Patched to retry.
-#
-# NOTE: On Linux, apply-servo-patch.sh also injects:
-#   servo = { path = "servo/components/servo" }
-# so the sandbox GPU broker / jail networking patch is used. Windows CI never
-# runs that injection and builds stock crates.io Servo.
 [patch.crates-io]
-# >>> lotus-servo-path-patch (linux build only; do not commit)
-servo = { path = "servo/components/servo" }
-# <<< lotus-servo-path-patch
 smithay = { path = "vendor/smithay" }

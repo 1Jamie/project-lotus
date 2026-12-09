@@ -568,9 +568,9 @@ pub fn ensure_started(window_id: String, proxy: EventLoopProxy<EngineCommand>) {
     drop(guard);
 
     thread::Builder::new()
-        .name("atrium-evdev-pad".into())
+        .name("lotus-evdev-pad".into())
         .spawn(move || pad_thread(window_id, proxy, state, stop))
-        .expect("spawn atrium-evdev-pad");
+        .expect("spawn lotus-evdev-pad");
     info!("[evdev-pad] watcher started");
 }
 

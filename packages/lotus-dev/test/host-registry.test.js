@@ -37,9 +37,3 @@ test('host registry — lazy getters, options precedence, and reset', () => {
     assert.strictEqual(getHostIpcRouter(), null);
     assert.strictEqual(getIpcPort(), 0);
 });
-
-test('network_broker — ctor ipcPort wins without lotus.js', () => {
-    const { NetworkBroker } = require(path.resolve(__dirname, '../../lotus-core/network_broker.js'));
-    const broker = new NetworkBroker({ ipcPort: 5555 });
-    assert.strictEqual(broker.ipcPort, 5555);
-});

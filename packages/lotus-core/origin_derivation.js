@@ -2,7 +2,7 @@
 //! Origin Derivation for Non-Standard Schemes, Calling-Realm Prototype Verification,
 //! and Wire Attestation Enforcement.
 
-const { normalizeOrigin } = require('./network_broker.js');
+const { normalizeOriginIpc: normalizeOrigin } = require('./origin_normalize.js');
 
 /**
  * Derives the authoritative origin and IPC eligibility for a URL according to the specification:

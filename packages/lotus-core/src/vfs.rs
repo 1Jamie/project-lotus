@@ -40,14 +40,16 @@ impl ByteLimitedLruCache {
 
         while self.current_bytes + size > self.max_bytes {
             if let Some((_, (old_data, _))) = self.cache.pop_lru() {
-                self.current_bytes -= old_data.len();
+                self.current_bytes = self.current_bytes.saturating_sub(old_data.len());
             } else {
                 break;
             }
         }
 
+        if let Some((_, (evicted_data, _))) = self.cache.push(key, val) {
+            self.current_bytes = self.current_bytes.saturating_sub(evicted_data.len());
+        }
         self.current_bytes += size;
-        self.cache.put(key, val);
     }
 }
 

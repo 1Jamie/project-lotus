@@ -80,6 +80,10 @@ test('Bridge Origin Guard - window.lotus is undefined when page origin is not in
     // 1. Untrusted origin -> window.lotus must remain undefined
     const untrustedWindow = vm.createContext({
         location: { origin: 'https://untrusted.example.org', protocol: 'https:', host: 'untrusted.example.org', href: 'https://untrusted.example.org/' },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setTimeout: () => 0,
+        clearTimeout: () => {},
     });
     untrustedWindow.window = untrustedWindow;
     untrustedWindow.self = untrustedWindow;
@@ -92,6 +96,10 @@ test('Bridge Origin Guard - window.lotus is undefined when page origin is not in
     // 2. Trusted origin -> window.lotus is defined and frozen
     const trustedWindow = vm.createContext({
         location: { origin: 'https://docs.example.com', protocol: 'https:', host: 'docs.example.com', href: 'https://docs.example.com/' },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        setTimeout: () => 0,
+        clearTimeout: () => {},
     });
     trustedWindow.window = trustedWindow;
     trustedWindow.self = trustedWindow;

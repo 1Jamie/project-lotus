@@ -189,16 +189,18 @@ unsafe fn compile_program(
     name: &str,
     vs: glow::Shader,
     fs_src: &str,
+    optional: bool,
 ) -> Option<glow::Program> {
     let fs = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
     gl.shader_source(fs, fs_src);
     gl.compile_shader(fs);
     if !gl.get_shader_compile_status(fs) {
-        log::error!(
-            "[lotus-kawase] {} FS compile failed: {}",
-            name,
-            gl.get_shader_info_log(fs)
-        );
+        let info = gl.get_shader_info_log(fs);
+        if optional {
+            log::debug!("[lotus-kawase] optional {} FS skipped: {}", name, info);
+        } else {
+            log::error!("[lotus-kawase] {} FS compile failed: {}", name, info);
+        }
         gl.delete_shader(fs);
         return None;
     }
@@ -219,11 +221,12 @@ unsafe fn compile_program(
     gl.delete_shader(fs);
 
     if !gl.get_program_link_status(program) {
-        log::error!(
-            "[lotus-kawase] {} link failed: {}",
-            name,
-            gl.get_program_info_log(program)
-        );
+        let info = gl.get_program_info_log(program);
+        if optional {
+            log::debug!("[lotus-kawase] optional {} link skipped: {}", name, info);
+        } else {
+            log::error!("[lotus-kawase] {} link failed: {}", name, info);
+        }
         gl.delete_program(program);
         return None;
     }
@@ -245,14 +248,14 @@ impl KawaseBlur {
                 return None;
             }
 
-            let down_program = match compile_program(&gl, "down", vs, KAWASE_DOWN_FS) {
+            let down_program = match compile_program(&gl, "down", vs, KAWASE_DOWN_FS, false) {
                 Some(p) => p,
                 None => {
                     gl.delete_shader(vs);
                     return None;
                 }
             };
-            let up_program = match compile_program(&gl, "up", vs, KAWASE_UP_FS) {
+            let up_program = match compile_program(&gl, "up", vs, KAWASE_UP_FS, false) {
                 Some(p) => p,
                 None => {
                     gl.delete_program(down_program);
@@ -260,7 +263,7 @@ impl KawaseBlur {
                     return None;
                 }
             };
-            let composite_program = match compile_program(&gl, "composite", vs, KAWASE_COMPOSITE_FS) {
+            let composite_program = match compile_program(&gl, "composite", vs, KAWASE_COMPOSITE_FS, false) {
                 Some(p) => p,
                 None => {
                     gl.delete_program(up_program);
@@ -269,8 +272,14 @@ impl KawaseBlur {
                     return None;
                 }
             };
-            let composite_program_oes =
-                compile_program(&gl, "composite-oes", vs, KAWASE_COMPOSITE_FS_OES);
+            let exts = gl.supported_extensions();
+            let supports_oes = exts.contains("GL_OES_EGL_image_external")
+                || exts.contains("GL_OES_EGL_image_external_essl3");
+            let composite_program_oes = if supports_oes {
+                compile_program(&gl, "composite-oes", vs, KAWASE_COMPOSITE_FS_OES, true)
+            } else {
+                None
+            };
             gl.delete_shader(vs);
 
             let down_tex_loc = gl.get_uniform_location(down_program, "u_texture");

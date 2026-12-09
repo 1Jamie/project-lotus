@@ -999,6 +999,12 @@ impl Anime4kPipeline {
     }
 }
 
+impl Drop for Anime4kPipeline {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

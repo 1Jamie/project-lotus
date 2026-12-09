@@ -52,15 +52,10 @@ For a full walkthrough, follow [**TUTORIAL.md: Building Your First Lotus App**](
 
 ## What's New in v0.5.0-devel
 
-* **Host WebGL GPU broker for sandboxed panes:** Sandboxed engines still composite the main document with CPU `SoftwareRenderingContext` and deliver finished pane pixels over sealed SHM. `<canvas>` WebGL commands are forwarded to a **host** GL thread over `LOTUS_GPU_FD` (no in-jail `/dev/dri` adapter). The default reliable path readbacks WebGL into canvas planes inside the jail, then still ships the full pane via SHM. Set `LOTUS_DISABLE_GPU_BROKER=1` to opt out at spawn; set `LOTUS_WEBGL_HOLE_PUNCH` only for an **experimental** opaque-canvas compositor fast path (off by default).
-* **Layout-tree split gutters & stretch-interim resize:** Weighted `.row()` / `.col()` splits expose draggable seams when `resizable: true` (default). During window or gutter reflow, the compositor can stretch the last good frame (local ghost textures; sandbox last SHM frame) until the new size is ready.
-* **Carried from v0.4.0:** Process-isolated sandboxed panes (`sandbox: true`, Linux experimental), multi-pane OpenGL compositor + `LayoutBuilder`, Servo v0.7.0 submodule + `servo-v0.7.0-webgl-broker.patch`, native `<select>` overlays, injected overlay scrollbars, and encrypted VFS (`--encrypt`).
-
-### Upgrading from v0.4.x to v0.5.0-devel
-
-* **No sandboxed-pane API break:** `sandbox: true` / `isolated` / Track 2 IPC are unchanged. Sandboxed WebGL now uses the host GPU broker by default when spawn succeeds—apps do not set `LOTUS_GPU_FD` themselves.
-* **Threat-model docs:** Do not assume “CPU-only, no WebGL.” The jail still has no GPU device nodes; GL work for WebGL runs on the **host** broker. Page paint remains software + SHM.
-* **v0.3 → v0.4 notes still apply** for multi-pane (`autoResizeMain: false`, `createPane`, `ready-to-show` / `frameless` aliases).
+* **Stock crates.io Servo (`=0.7.0`) across all platforms:** Linux builds now use stock `crates.io` `servo` (`=0.7.0`) directly, with no Servo submodule or patch script required. *(The earlier experimental Linux multi-process `lotus-supervisor` / `lotus-engine` sandbox and WebGL broker are archived on branch `archive/engine-sandbox`.)*
+* **Structured `NestConfig` & primitive cleanup:** `app.setNestConfig({ portalBusName, ipcPrefix, screencastMode, ... })` and `win.setNestInputConfig(...)` replace product-specific environment variables inside `lotus-core`.
+* **Layout-tree split gutters & stretch-interim resize:** Weighted `.row()` / `.col()` splits expose draggable seams when `resizable: true` (default). During window or gutter reflow, the compositor can stretch the last good frame using ghost textures until the new size is ready.
+* **Multi-pane OpenGL compositor, SGSR / Petal-SR / FSR1 / Anime4K upscaling, native `<select>` overlays, injected overlay scrollbars, and encrypted VFS (`--encrypt`).**
 
 ---
 
@@ -79,34 +74,20 @@ Window rendering is built on `winit` 0.30 and `window-vibrancy` 0.5. By clearing
 
 ---
 
-## IPC Security Model & Process Isolation
+## IPC Access Control (Track 1 & Track 2)
 
-Lotus distinguishes between trusted local application chrome and untrusted third-party content using two distinct execution tracks:
+Lotus provides two IPC tracks depending on whether a pane loads local app UI or a remote origin:
 
-### Track 1: Trusted In-Process Windows & Panes
-For trusted local UI (`lotus-resource://` and `localhost`), Node.js runs alongside Servo in the main process with high-speed direct IPC:
+### Track 1: Local Application UI
+For local UI (`lotus-resource://` and `localhost`), Node.js runs alongside Servo in the main process with direct IPC:
 1. **Per-Session Ephemeral UUID Token:** On startup, Rust generates a random UUID v4 token. Any local process or WebSocket upgrade request on `127.0.0.1` without the exact token is rejected with `401 Unauthorized`.
-2. **Origin-Scoped Token Injection:** The `UserScript` populating `window.lotus.token` only runs on `lotus-resource:` and `localhost`/`127.0.0.1`. Remote origins (such as `https://example.com`) never receive credentials.
+2. **Origin-Scoped Token Injection:** The `UserScript` populating `window.lotus.token` only runs on `lotus-resource:` and `localhost`/`127.0.0.1`. Remote origins (such as `https://example.com`) never receive Track 1 credentials.
 3. **`Host` and `Origin` Header Validation:** The WebSocket upgrade handler validates that `Host` strictly targets `127.0.0.1` or `localhost` (preventing DNS rebinding).
 
-### Track 2: Process-Isolated Sandboxed Panes (`sandbox: true` — Experimental, Linux Only)
-When embedding external websites, user-submitted HTML, or third-party web apps on Linux, set `sandbox: true` when creating the pane:
-```javascript
-const webPane = win.createPane('docs-viewer', {
-    url: 'https://docs.example.com',
-    sandbox: true,                              // Spawns in an unprivileged, sandboxed child engine
-    isolated: false,                            // Set true for a dedicated OS process per pane
-    allowedChannels: ['notes'],                 // Strictly whitelist authorized capability channels
-    trustedOrigins: ['https://docs.example.com']
-});
-```
-* **Platform & Fail-Closed Gating:** Requires Linux (`x86_64`) with a Landlock-capable kernel (5.13+) and unprivileged user namespaces; unsupported inside Flatpak. If `sandbox: true` is used where unavailable, Lotus throws `E_SECURITY_ISOLATION_UNSUPPORTED_PLATFORM` rather than silently loading content unsandboxed.
-* **OS-Level Sandbox:** Runs inside `CLONE_NEWUSER`, `CLONE_NEWNET`, and `CLONE_NEWPID` namespaces with zero capabilities, Landlock filesystem jailing (denies writes to host directories; writes only to a private `0o700` scratch directory purged on exit), and Stage B Seccomp BPF filters (`SECCOMP_FILTER_FLAG_TSYNC`) applied before untrusted content is parsed.
-* **Software page paint + sealed SHM:** Sandboxed panes rasterize the main document with `SoftwareRenderingContext` (no in-jail GPU adapter / `/dev/dri`). Finished pane frames stream to the host OpenGL compositor through read-only sealed `memfd` buffers (`0o400` + `SYS_fchmod` lockout).
-* **Host WebGL GPU broker (default on Linux):** `<canvas>` WebGL is forwarded to a host GL thread over `LOTUS_GPU_FD` (`servo-v0.7.0-webgl-broker.patch` + `webgl_broker.rs`). The default path readbacks into the jail and still delivers the pane via SHM. Opt out with `LOTUS_DISABLE_GPU_BROKER=1`; `LOTUS_WEBGL_HOLE_PUNCH` enables an experimental opaque hole-punch compositor path (off by default).
-* **Anti-SSRF NetworkBroker:** The engine has no direct network access; all HTTP/HTTPS traffic goes through `NetworkBroker` on the host, enforcing DNS socket pinning, blocking loopback (`localhost` / `127.0.0.1`) and private IP ranges (RFC 1918) by default (configurable via `app.defaultSecureConstellation.allowLocalhost = true`), and enforcing a 64 MiB payload cap.
-* **Capability Gating & Single-Use Tickets:** Trusted origins receive `window.lotus` (`invoke`, `on`, `off`) and authenticate via `/ipc/handshake` with a constant-time bootstrap secret to obtain a single-use 256-bit WebSocket ticket (`/ipc/secure-ws`). Untrusted origins and subframes see `window.lotus === undefined`.
-* **Crash Isolation & Pooling:** By default, `sandbox: true` panes share a pooled child engine (or pass `isolated: true` for a dedicated process per pane). If a sandboxed engine crashes, the host process and local UI panes stay up, the crashed pane stops updating, and `app.defaultSecureConstellation` emits a `'crashed'` event.
+### Track 2: Origin- & Channel-Scoped IPC (`allowedChannels`, `trustedOrigins`)
+For panes that load a remote origin and need narrow, capability-scoped access to specific Node handlers:
+* **Origin & Subframe Gating:** Only top-level documents matching `trustedOrigins` can authenticate via `/ipc/handshake` for a single-use 256-bit WebSocket ticket (`/ipc/secure-ws`). Other origins and `<iframe>` / `about:srcdoc` subframes see `window.lotus === undefined`.
+* **Channel Allowlisting & Output Projection:** Panes declare `allowedChannels`, while `ipcMain.register(method, handler, { channel, returns })` restricts callable methods and projects responses onto `Object.create(null)`.
 
 ---
 
@@ -221,43 +202,48 @@ npx lotus build --target deb --encrypt
 
 ---
 
+## Linux-Only Subsystem: Nested Wayland & Upscalers (`lotus-nest`)
+
+Lotus also ships an optional Linux-only nested compositor (`lotus-nest`) built on [Smithay](https://github.com/Smithay/smithay). It is compiled only when targeting Linux (`cfg(target_os = "linux")`) and is a no-op on Windows.
+
+This part is aimed at specialized Linux apps like micro-compositors, gaming overlays, and handheld shells that need to embed external Wayland, Xwayland, or Flatpak windows (`win.createExternalAppPane(...)`) alongside Servo UI panes. External surfaces come in over zero-copy DMA-BUF (`EGLImageKHR` / `samplerExternalOES`), with optional D-Bus notification forwarding, PipeWire screencast portal bridging, and host config via `app.setNestConfig(...)` and `win.setNestInputConfig(...)`.
+
+Because micro-compositors often run games or external apps at a lower internal resolution (e.g. 720p on a 1080p or 1440p panel), Lotus includes GLSL upscaling and sharpening passes: SGSR, Petal-SR (mode `'asgsr'`), FSR 1.0 + RCAS, and Anime4K (`win.setHostUpscale({ mode })` or `clientUpscale: 'sgsr'`).
+
+If you are building a normal desktop app and never call these APIs, none of this runs or takes up resources:
+* The nested Smithay Wayland/Xwayland server only starts when `win.createExternalAppPane(...)` is called. Normal Servo apps do not spawn any Wayland/Xwayland threads or sockets.
+* Upscaler shaders and offscreen FBOs/textures are only compiled and allocated when you turn on a mode other than `'off'` (the default). Switching away from `anime4k` or `fsr1`/RCAS also frees their temporary FBO, texture, and pipeline.
+
+---
+
 ## Documentation & Repository Structure
 
-Lotus is an **npm workspaces monorepo** for the published JS packages, plus **sibling Rust crates** for the Linux sandboxed engine path:
+Lotus is an **npm workspaces monorepo** for the published JS packages:
 
 | Path / Document | Role | Contents |
 |-----------------|------|----------|
-| [**Step-by-Step Tutorial**](./TUTORIAL.md) | Docs | Walkthrough: frameless UI, IPC, multi-pane layouts, sandboxing, packaging. |
-| [**`@lotus-gui/core` Docs**](./packages/lotus-core/README.md) | npm: `@lotus-gui/core` | Host runtime: `ServoWindow`, `LayoutBuilder`, `Pane`, `ipcMain`, `app`, sandbox APIs. |
+| [**Step-by-Step Tutorial**](./TUTORIAL.md) | Docs | Walkthrough: frameless UI, IPC, multi-pane layouts, Track 2 IPC, packaging. |
+| [**`@lotus-gui/core` Docs**](./packages/lotus-core/README.md) | npm: `@lotus-gui/core` | Host runtime: `ServoWindow`, `LayoutBuilder`, `Pane`, `ipcMain`, `app`. |
 | [**`@lotus-gui/dev` Docs**](./packages/lotus-dev/README.md) | npm: `@lotus-gui/dev` | CLI: `lotus init` / `dev` / `build`, `lotus.config.json`, SEA, `--encrypt`. |
-| [**Contributor Guide**](./packages/lotus-core/CONTRIBUTING.md) | Docs | Building core locally, showcase apps, Servo patch, sandbox WebGL broker flags. |
-| `packages/lotus-engine` | Rust bin (not on npm) | Sandboxed Servo process (`PID_secure_engine`); page SHM + WebGL broker client. |
-| `packages/lotus-supervisor` | Rust lib/bins (not on npm) | Stage A namespaces / Landlock / spawn; SHM + GPU frame helpers shared with core. |
+| [**Contributor Guide**](./packages/lotus-core/CONTRIBUTING.md) | Docs | Building core locally and running showcase apps. |
 
 ```text
 lotus/
 ├── README.md / TUTORIAL.md
 ├── package.json                        # npm workspaces root (packages/*)
-├── scripts/
-│   ├── apply-servo-patch.sh            # Apply servo-v0.7.0-webgl-broker.patch
-│   └── gen-webgl-broker-wire.py        # Regenerates broker wire helpers
 └── packages/
-    ├── lotus-core/                     # @lotus-gui/core — host Node addon + in-process Servo
-    │   ├── src/                        # N-API, winit loop, layout tree, compositor (src/gl/)
-    │   ├── lotus.js / launcher.js      # JS API + sandboxed-engine spawn / GPU FD wiring
-    │   ├── secure_constellation.js     # Pooled vs isolated sandbox engine pool
-    │   ├── patches/                    # servo-v0.7.0-webgl-broker.patch
-    │   ├── servo/                      # Git submodule (Servo v0.7.0 + patch)
+    ├── lotus-core/                     # @lotus-gui/core: host Node addon + in-process Servo
+    │   ├── src/                        # N-API, winit loop, nest_config, layout, compositor (src/gl/)
+    │   ├── lib/                        # ipc.js, layout.js, pane.js, window.js
+    │   ├── lotus.js                    # JS API entrypoint
     │   ├── resources/                  # IPC bridge, scrollbars, <select> overlay UI
-    │   └── test_apps/                  # test_app, multi_pane_test_app, sandbox_test_app
-    ├── lotus-dev/                      # @lotus-gui/dev — init / dev / build CLI
-    │   ├── bin/lotus.js
-    │   └── lib/templates/
-    ├── lotus-engine/                   # Sandboxed child Servo binary (Linux)
-    └── lotus-supervisor/               # Sandbox Stage A + shared SHM/GPU frame crates
+    │   └── test_apps/                  # test_app, multi_pane_test_app
+    └── lotus-dev/                      # @lotus-gui/dev: init / dev / build CLI
+        ├── bin/lotus.js
+        └── lib/templates/
 ```
 
-`npm install` / `npm run build` at the repo root drive the **workspaces** (`lotus-core`, `lotus-dev`). Building sandboxed panes also needs release (or debug) **`lotus-supervisor`** and **`lotus-engine`** binaries; core’s launcher resolves them via `LOTUS_NATIVE_PROFILE` (`release` preferred).
+`npm install` / `npm run build` at the repo root drive the **workspaces** (`lotus-core`, `lotus-dev`).
 
 ---
 
@@ -318,21 +304,18 @@ sudo dnf install rpm-build
 ### 2. Clone & Compile
 
 ```bash
-git clone --recurse-submodules https://github.com/1jamie/project-lotus.git
+git clone https://github.com/1jamie/project-lotus.git
 cd project-lotus
 npm install
 
-# Host addon (@lotus-gui/core): applies the Servo patch, then builds the N-API .node
+# Host addon (@lotus-gui/core): compiles against stock crates.io servo =0.7.0
 cd packages/lotus-core
 npm run build:debug    # faster incremental
-# npm run build        # release .node
-
-# Linux sandboxed path (sibling crates; use release on low-RAM hosts with -j1)
-cd ../lotus-supervisor && cargo build --release -j1
-cd ../lotus-engine && cargo build --release -j1
+# npm run build:fast   # release-fast .node
+# npm run build        # full LTO release .node
 ```
 
-The first Servo/host compile takes a long time (submodule at `packages/lotus-core/servo` + `patches/servo-v0.7.0-webgl-broker.patch`). Incremental rebuilds only recompile what changed. Set `LOTUS_NATIVE_PROFILE=release` when running apps so the launcher prefers the release engine/supervisor binaries.
+The first Servo/host compile takes a few minutes while Cargo builds `servo` (`=0.7.0`). Incremental rebuilds only recompile what changed.
 
 ---
 
@@ -349,7 +332,7 @@ PRs, bug reports, and ideas are welcome. Please keep the `winit` 0.30 and `gluti
 
 ## Pieces of the Puzzle
 
-* **[Servo](https://servo.org/) ([GitHub](https://github.com/servo/servo)):** The memory-safe, parallel browser engine written in Rust, vendored as the `packages/lotus-core/servo` submodule (tag `v0.7.0`) plus Lotus’s WebGL-broker patch. Trusted panes paint through Lotus’s `RenderingContext`; sandboxed engines use SHM + the host WebGL broker.
+* **[Servo](https://servo.org/) ([GitHub](https://github.com/servo/servo)):** The memory-safe, parallel browser engine written in Rust, consumed directly as stock `servo` (`=0.7.0`) from crates.io. Panes paint through Lotus’s `LotusPaneContext` `RenderingContext`.
 * **[Node.js](https://nodejs.org/) ([GitHub](https://github.com/nodejs/node)):** The JavaScript runtime that drives your application logic and OS integration.
 * **[Winit](https://winit.rs/) ([GitHub](https://github.com/rust-windowing/winit)):** Cross-platform window creation, input handling, and event loop management in Rust.
 * **[window-vibrancy](https://github.com/tauri-apps/window-vibrancy):** Native OS window transparency and vibrancy effects.
@@ -359,7 +342,7 @@ PRs, bug reports, and ideas are welcome. Please keep the `winit` 0.30 and `gluti
 
 ## P.S. Why Lotus Exists
 
-This spot used to brag that the entire framework was ~1,800 lines of code. Well... I added a full multi-pane OpenGL compositor, native `<select>` overlays, GPU scrollbars, and an encrypted VFS, so the line count climbed a bit to **roughly 7,500 lines of code** (`~5,700` lines of Rust and `~1,800` lines of JS). It's still pretty tiny for a desktop runtime, and it massively opened up what you can actually build with it.
+This spot used to brag that the entire framework was ~1,800 lines of code. Since then it has grown to include a full multi-pane OpenGL compositor, a nested Wayland/Xwayland compositor with SGSR/Petal-SR/FSR1/Anime4K upscaling, native `<select>` overlays, GPU scrollbars, and an encrypted VFS, while keeping a lean, single-process N-API core.
 
 I didn't try to build an operating system inside your operating system; I just gave Node.js a window and cut the fat until there was nothing left but speed.
 
